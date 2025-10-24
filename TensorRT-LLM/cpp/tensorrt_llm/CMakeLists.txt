@@ -19,23 +19,10 @@ set(SHARED_TARGET
     PARENT_SCOPE)
 set(API_INCLUDE_DIR ${PROJECT_SOURCE_DIR}/include)
 
-find_package(MPI REQUIRED)
-message(STATUS "Using MPI_C_INCLUDE_DIRS: ${MPI_C_INCLUDE_DIRS}")
-message(STATUS "Using MPI_C_LIBRARIES: ${MPI_C_LIBRARIES}")
-
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/cutlass_extensions/include
-                    ${API_INCLUDE_DIR} ${MPI_C_INCLUDE_DIRS})
+                    ${API_INCLUDE_DIR})
 
-add_subdirectory(common)
-add_subdirectory(kernels)
-add_subdirectory(layers)
-add_subdirectory(runtime)
-
-set(BATCH_MANAGER_TARGET tensorrt_llm_batch_manager_static)
-set(BATCH_MANAGER_TARGET_ARCH "unknown")
-
-set(EXECUTOR_TARGET tensorrt_llm_executor_static)
-set(EXECUTOR_TARGET_ARCH "unknown")
+set(TARGET_ARCH "unknown")
 
 message(STATUS "CMAKE_SYSTEM_PROCESSOR: ${CMAKE_SYSTEM_PROCESSOR}")
 if(NOT WIN32) # Linux
@@ -54,11 +41,9 @@ if(NOT WIN32) # Linux
   message(STATUS "Operating System: ${OS_ID}, ${OS_VERSION_ID}")
 
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64")
-    set(BATCH_MANAGER_TARGET_ARCH "x86_64-linux-gnu")
-    set(EXECUTOR_TARGET_ARCH "x86_64-linux-gnu")
+    set(TARGET_ARCH "x86_64-linux-gnu")
   elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
-    set(BATCH_MANAGER_TARGET_ARCH "aarch64-linux-gnu")
-    set(EXECUTOR_TARGET_ARCH "aarch64-linux-gnu")
+    set(TARGET_ARCH "aarch64-linux-gnu")
     if(NOT ${OS_ID} MATCHES "ubuntu" OR ${OS_VERSION_ID} VERSION_LESS 22.04)
       message(
         FATAL_ERROR
@@ -72,8 +57,7 @@ if(NOT WIN32) # Linux
 else() # Windows
   # AMD64, IA64, ARM64, EM64T, X86
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64")
-    set(BATCH_MANAGER_TARGET_ARCH "x86_64-windows-msvc")
-    set(EXECUTOR_TARGET_ARCH "x86_64-windows-msvc")
+    set(TARGET_ARCH "x86_64-windows-msvc")
   else()
     message(
       FATAL_ERROR
@@ -81,131 +65,191 @@ else() # Windows
   endif()
 endif()
 
-if(BUILD_BATCH_MANAGER)
-  add_subdirectory(batch_manager)
-else()
-  add_library(${BATCH_MANAGER_TARGET} STATIC IMPORTED)
-  if(NOT WIN32) # Linux
-    if(USE_CXX11_ABI)
-      set(BATCH_MANAGER_LIB_LOC
-          "${CMAKE_CURRENT_SOURCE_DIR}/batch_manager/${BATCH_MANAGER_TARGET_ARCH}/libtensorrt_llm_batch_manager_static.a"
-      )
-    else()
-      set(BATCH_MANAGER_LIB_LOC
-          "${CMAKE_CURRENT_SOURCE_DIR}/batch_manager/${BATCH_MANAGER_TARGET_ARCH}/libtensorrt_llm_batch_manager_static.pre_cxx11.a"
-      )
-    endif()
-  else() # Windows
-    set(BATCH_MANAGER_LIB_LOC
-        "${CMAKE_CURRENT_SOURCE_DIR}/batch_manager/${BATCH_MANAGER_TARGET_ARCH}/tensorrt_llm_batch_manager_static.lib"
-    )
+if(ENABLE_MULTI_DEVICE)
+  find_package(MPI REQUIRED)
+  message(STATUS "Using MPI_C_INCLUDE_DIRS: ${MPI_C_INCLUDE_DIRS}")
+  message(STATUS "Using MPI_C_LIBRARIES: ${MPI_C_LIBRARIES}")
+  include_directories(${MPI_C_INCLUDE_DIRS})
+endif()
+
+if(ENABLE_NVSHMEM)
+  # Add hints for aarch64
+  find_package(NVSHMEM REQUIRED HINTS /usr/lib/sbsa-linux-gnu/cmake/nvshmem/)
+  include_directories(/usr/include/nvshmem/)
+endif()
+
+if(NOT WIN32)
+  set(DECODER_SHARED_TARGET_0 decoder_attention_0)
+  set(DECODER_SHARED_TARGET_1 decoder_attention_1)
+endif()
+
+# Build internal cutlass kernels as subproject
+if(INTERNAL_CUTLASS_KERNELS_PATH)
+  set(BUILD_INTERNAL_CUTLASS_KERNELS ON)
+  set(BUILD_NVRTC_WRAPPER ON)
+  if(NOT EXISTS ${INTERNAL_CUTLASS_KERNELS_PATH}/CMakeLists.txt
+     AND EXISTS ${INTERNAL_CUTLASS_KERNELS_PATH}/cpp/CMakeLists.txt)
+    set(INTERNAL_CUTLASS_KERNELS_PATH ${INTERNAL_CUTLASS_KERNELS_PATH}/cpp)
   endif()
-  set_property(TARGET ${BATCH_MANAGER_TARGET} PROPERTY IMPORTED_LOCATION
-                                                       ${BATCH_MANAGER_LIB_LOC})
-  file(SIZE ${BATCH_MANAGER_LIB_LOC} BATCH_MANAGER_LIB_SIZE)
-  if(BATCH_MANAGER_LIB_SIZE LESS 1024)
+
+  add_subdirectory(${INTERNAL_CUTLASS_KERNELS_PATH}
+                   ${PROJECT_BINARY_DIR}/internal_cutlass_kernels)
+endif()
+
+# Import internal cutlass kernels
+set(INTERNAL_CUTLASS_KERNELS_TARGET
+    tensorrt_llm_internal_cutlass_kernels_static)
+set(INTERNAL_CUTLASS_KERNELS_TARGET_ARCH ${TARGET_ARCH})
+if(NOT INTERNAL_CUTLASS_KERNELS_PATH)
+  add_library(${INTERNAL_CUTLASS_KERNELS_TARGET} STATIC IMPORTED)
+  set(INTERNAL_CUTLASS_KERNELS_LIB_TARBALL
+      "${CMAKE_CURRENT_SOURCE_DIR}/kernels/internal_cutlass_kernels/${INTERNAL_CUTLASS_KERNELS_TARGET_ARCH}/${INTERNAL_CUTLASS_KERNELS_TARGET}.tar.xz"
+  )
+  if(NOT WIN32) # Linux
+    set(INTERNAL_CUTLASS_KERNELS_LIB_NAME
+        "lib${INTERNAL_CUTLASS_KERNELS_TARGET}.a")
+  else() # Windows
+    set(INTERNAL_CUTLASS_KERNELS_LIB_NAME
+        "${INTERNAL_CUTLASS_KERNELS_TARGET}.lib")
+  endif()
+  set(INTERNAL_CUTLASS_KERNELS_LIB_PATH
+      "${CMAKE_CURRENT_BINARY_DIR}/${INTERNAL_CUTLASS_KERNELS_LIB_NAME}")
+  add_custom_command(
+    OUTPUT ${INTERNAL_CUTLASS_KERNELS_LIB_PATH}
+    COMMAND ${CMAKE_COMMAND} -E tar xf ${INTERNAL_CUTLASS_KERNELS_LIB_TARBALL}
+    DEPENDS ${INTERNAL_CUTLASS_KERNELS_LIB_TARBALL}
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    VERBATIM)
+  add_custom_target(${INTERNAL_CUTLASS_KERNELS_TARGET}_helper
+                    DEPENDS ${INTERNAL_CUTLASS_KERNELS_LIB_PATH})
+  add_dependencies(${INTERNAL_CUTLASS_KERNELS_TARGET}
+                   ${INTERNAL_CUTLASS_KERNELS_TARGET}_helper)
+  set_property(TARGET ${INTERNAL_CUTLASS_KERNELS_TARGET}
+               PROPERTY IMPORTED_LOCATION ${INTERNAL_CUTLASS_KERNELS_LIB_PATH})
+  target_include_directories(
+    ${INTERNAL_CUTLASS_KERNELS_TARGET}
+    INTERFACE
+      "${CMAKE_CURRENT_SOURCE_DIR}/kernels/internal_cutlass_kernels/include")
+  file(SIZE ${INTERNAL_CUTLASS_KERNELS_LIB_TARBALL}
+       INTERNAL_CUTLASS_KERNELS_LIB_SIZE)
+  if(INTERNAL_CUTLASS_KERNELS_LIB_SIZE LESS 1024)
     message(
       FATAL_ERROR
-        "The batch manager library is truncated or incomplete. This is usually caused by using Git LFS (Large File Storage) incorrectly. Please try running command `git lfs install && git lfs pull`."
+        "The internal_cutlass_kernels library is truncated or incomplete. This is usually caused by using Git LFS (Large File Storage) incorrectly. Please try running command `git lfs install && git lfs pull`."
     )
   endif()
 endif()
 
-if(BUILD_EXECUTOR)
-  add_subdirectory(executor)
-else()
-  add_library(${EXECUTOR_TARGET} STATIC IMPORTED)
-  if(NOT WIN32) # Linux
-    if(USE_CXX11_ABI)
-      set(EXECUTOR_LIB_LOC
-          "${CMAKE_CURRENT_SOURCE_DIR}/executor/${EXECUTOR_TARGET_ARCH}/libtensorrt_llm_executor_static.a"
-      )
-    else()
-      set(EXECUTOR_LIB_LOC
-          "${CMAKE_CURRENT_SOURCE_DIR}/executor/${EXECUTOR_TARGET_ARCH}/libtensorrt_llm_executor_static.pre_cxx11.a"
-      )
-    endif()
-  else() # Windows
-    set(EXECUTOR_LIB_LOC
-        "${CMAKE_CURRENT_SOURCE_DIR}/executor/${EXECUTOR_TARGET_ARCH}/tensorrt_llm_executor_static.lib"
-    )
-  endif()
-  set_property(TARGET ${EXECUTOR_TARGET} PROPERTY IMPORTED_LOCATION
-                                                  ${EXECUTOR_LIB_LOC})
-  file(SIZE ${EXECUTOR_LIB_LOC} EXECUTOR_LIB_SIZE)
-  if(EXECUTOR_LIB_SIZE LESS 1024)
+add_subdirectory(common)
+add_subdirectory(kernels)
+add_subdirectory(layers)
+add_subdirectory(runtime)
+add_subdirectory(testing)
+add_subdirectory(executor_worker)
+
+if(ENABLE_CUFILE)
+  find_library(
+    CUFILE_LIBRARY cufile HINTS ${CUDAToolkit_LIBRARY_DIR}
+                                /usr/lib/${TARGET_ARCH} /usr/local/lib)
+  if(NOT CUFILE_LIBRARY)
+    # FATAL_ERROR if user explicitly requests with GDS if CUDA's libcufile.so is
+    # not found.
     message(
       FATAL_ERROR
-        "The executor library is truncated or incomplete. This is usually caused by using Git LFS (Large File Storage) incorrectly. Please try running command `git lfs install && git lfs pull`."
+        "cuFile library not found. Set -DENABLE_CUFILE=OFF if cufile isn't required."
     )
+  else()
+    message(STATUS "Linking with cufile: ${CUFILE_LIBRARY}")
   endif()
+else()
+  message(STATUS "ENABLE_CUFILE=OFF, skipping GDS linkage.")
 endif()
+
+set(BATCH_MANAGER_TARGET tensorrt_llm_batch_manager_static)
+set(BATCH_MANAGER_TARGET_ARCH ${TARGET_ARCH})
+add_subdirectory(batch_manager)
+
+set(EXECUTOR_TARGET tensorrt_llm_executor_static)
+set(EXECUTOR_TARGET_ARCH ${TARGET_ARCH})
+set(UCX_WRAPPER_TARGET tensorrt_llm_ucx_wrapper)
+
+if(NIXL_ROOT)
+  set(NIXL_WRAPPER_TARGET tensorrt_llm_nixl_wrapper)
+endif()
+
+add_subdirectory(executor)
 
 find_package(Threads REQUIRED)
 target_link_libraries(${BATCH_MANAGER_TARGET} INTERFACE Threads::Threads)
 target_link_libraries(${EXECUTOR_TARGET} INTERFACE Threads::Threads)
 
-if(NOT WIN32)
-  if(USE_CXX11_ABI)
-    add_custom_command(
-      OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/.check_symbol"
-      COMMAND nm -C $<TARGET_FILE:${BATCH_MANAGER_TARGET}> | grep -q
-              'std::__cxx11::'
-      DEPENDS ${BATCH_MANAGER_TARGET})
-  else()
-    add_custom_command(
-      OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/.check_symbol"
-      COMMAND nm -C $<TARGET_FILE:${BATCH_MANAGER_TARGET}> | grep -qv
-              'std::__cxx11::'
-      DEPENDS ${BATCH_MANAGER_TARGET})
-  endif()
-  add_custom_target(check_symbol
-                    DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/.check_symbol")
-else()
-  add_custom_target(check_symbol)
-endif()
-
-if(NOT WIN32)
-  if(USE_CXX11_ABI)
-    add_custom_command(
-      OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/.check_symbol_executor"
-      COMMAND nm -C $<TARGET_FILE:${EXECUTOR_TARGET}> | grep -q 'std::__cxx11::'
-      DEPENDS ${EXECUTOR_TARGET})
-  else()
-    add_custom_command(
-      OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/.check_symbol_executor"
-      COMMAND nm -C $<TARGET_FILE:${EXECUTOR_TARGET}> | grep -qv
-              'std::__cxx11::'
-      DEPENDS ${EXECUTOR_TARGET})
-  endif()
-  add_custom_target(
-    check_symbol_executor
-    DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/.check_symbol_executor")
-else()
-  add_custom_target(check_symbol_executor)
-endif()
-
 set(TRTLLM_LINK_LIBS
+    ${CUDA_DRV_LIB}
     ${CUBLAS_LIB}
     ${CUBLASLT_LIB}
-    ${CUDNN_LIB}
+    ${CURAND_LIB}
     ${CMAKE_DL_LIBS}
-    ${MPI_C_LIBRARIES}
-    ${NCCL_LIB}
     ${TRT_LIB}
     common_src
     kernels_src
-    cutlass_src_pre_hopper
-    cutlass_src_hopper
+    flash_mla_src
+    context_attention_src
+    decoder_attention_src
+    trtllm_gen_fmha
+    trtllm_gen_fp8_block_scale_moe
+    trtllm_gen_gemm
+    trtllm_gen_gemm_gated_act
+    trtllm_gen_batched_gemm
+    selective_scan_src
+    ws_layernorm_src
+    fpA_intB_gemm_src
+    # moe_gemm_src
+    fb_gemm_src
+    gemm_swiglu_sm90_src
+    cutlass_src
     layers_src
-    runtime_src)
+    runtime_src
+    testing_src
+    userbuffers_src
+    ${DECODER_SHARED_TARGET_0}
+    ${DECODER_SHARED_TARGET_1})
+if(USING_OSS_CUTLASS_LOW_LATENCY_GEMM)
+  set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} low_latency_gemm_src)
+  message(STATUS "USING_OSS_CUTLASS_LOW_LATENCY_GEMM")
+endif()
+
+if(USING_OSS_CUTLASS_FP4_GEMM)
+  set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} fp4_gemm_src)
+  message(STATUS "USING_OSS_CUTLASS_FP4_GEMM")
+endif()
+
+if(USING_OSS_CUTLASS_MOE_GEMM)
+  set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} moe_gemm_src)
+  message(STATUS "USING_OSS_CUTLASS_MOE_GEMM")
+endif()
+
+if(USING_OSS_CUTLASS_ALLREDUCE_GEMM)
+  set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} ar_gemm_src)
+  message(STATUS "USING_OSS_CUTLASS_ALLREDUCE_GEMM")
+endif()
+
+if(ENABLE_MULTI_DEVICE)
+  set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} ${MPI_C_LIBRARIES} ${NCCL_LIB})
+endif()
+
+if(ENABLE_NVSHMEM)
+  set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} nvshmem::nvshmem_host
+                       nvshmem::nvshmem_device)
+endif()
 
 if(NOT WIN32) # Unix-like compilers
   set(UNDEFINED_FLAG "-Wl,--no-undefined")
   set(AS_NEEDED_FLAG "-Wl,--as-needed")
+  set(NO_AS_NEEDED_FLAG "-Wl,--no-as-needed")
 else() # Windows
   set(UNDEFINED_FLAG "")
   set(AS_NEEDED_FLAG "")
+  set(NO_AS_NEEDED_FLAG "")
 endif()
 
 set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
@@ -219,48 +263,59 @@ set_target_properties(
 
 target_link_libraries(${SHARED_TARGET} PUBLIC ${TRTLLM_LINK_LIBS})
 
-if(WIN32)
-  target_link_libraries(${SHARED_TARGET}
-                        PUBLIC $<TARGET_FILE:${BATCH_MANAGER_TARGET}>)
-  set_target_properties(
-    ${SHARED_TARGET} PROPERTIES LINK_FLAGS
-                                "/WHOLEARCHIVE:${BATCH_MANAGER_TARGET}")
-else()
-  # Assume everything else is like gcc
-  target_link_libraries(
-    ${SHARED_TARGET}
-    PRIVATE "-Wl,--whole-archive" $<TARGET_FILE:${BATCH_MANAGER_TARGET}>
-            "-Wl,--no-whole-archive")
+if(ENABLE_CUFILE)
+  target_link_libraries(${SHARED_TARGET} PUBLIC ${CUFILE_LIBRARY})
 endif()
 
-if(WIN32)
-  target_link_libraries(${SHARED_TARGET}
-                        PUBLIC $<TARGET_FILE:${EXECUTOR_TARGET}>)
-  set_target_properties(
-    ${SHARED_TARGET} PROPERTIES LINK_FLAGS "/WHOLEARCHIVE:${EXECUTOR_TARGET}")
-else()
-  # Assume everything else is like gcc
-  target_link_libraries(
-    ${SHARED_TARGET}
-    PRIVATE "-Wl,--whole-archive" $<TARGET_FILE:${EXECUTOR_TARGET}>
-            "-Wl,--no-whole-archive")
-endif()
+target_link_libraries(
+  ${SHARED_TARGET}
+  PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,${BATCH_MANAGER_TARGET}>
+          $<LINK_LIBRARY:WHOLE_ARCHIVE,${EXECUTOR_TARGET}>
+          $<LINK_LIBRARY:WHOLE_ARCHIVE,fp8_blockscale_gemm_src>
+          $<LINK_LIBRARY:WHOLE_ARCHIVE,${INTERNAL_CUTLASS_KERNELS_TARGET}>)
 
-add_dependencies(${SHARED_TARGET} check_symbol)
-add_dependencies(${SHARED_TARGET} check_symbol_executor)
+# Link kernel_src and cutlass_src. static internal cutlass lib overridden.
+target_link_libraries(${SHARED_TARGET} PUBLIC kernels_src cutlass_src)
 
 # Cyclic dependency of batch manager on TRT-LLM
 target_link_libraries(${BATCH_MANAGER_TARGET} INTERFACE ${SHARED_TARGET})
-
 # Cyclic dependency of executor on TRT-LLM
 target_link_libraries(${EXECUTOR_TARGET} INTERFACE ${SHARED_TARGET})
+
+# Cyclic dependency of UCX data transceiver on TRT-LLM
+if(TARGET ${UCX_WRAPPER_TARGET})
+  target_link_libraries(${UCX_WRAPPER_TARGET} INTERFACE ${SHARED_TARGET})
+  add_dependencies(${SHARED_TARGET} ${UCX_WRAPPER_TARGET})
+endif()
+
+if(TARGET ${NIXL_WRAPPER_TARGET})
+  target_link_libraries(${NIXL_WRAPPER_TARGET} INTERFACE ${SHARED_TARGET})
+  add_dependencies(${SHARED_TARGET} ${NIXL_WRAPPER_TARGET})
+endif()
+
+if(NOT WIN32)
+  set_target_properties(${SHARED_TARGET} PROPERTIES LINK_FLAGS
+                                                    "-Wl,-rpath='$ORIGIN'")
+endif()
 
 if(BUILD_PYT)
   add_subdirectory(thop)
 endif()
 
-if(BUILD_PYBIND)
+if(BINDING_TYPE STREQUAL "pybind")
   add_subdirectory(pybind)
+endif()
+
+if(BINDING_TYPE STREQUAL "nanobind")
+  add_subdirectory(nanobind)
+endif()
+
+if(BUILD_DEEP_EP)
+  add_subdirectory(deep_ep)
+endif()
+
+if(BUILD_DEEP_GEMM)
+  add_subdirectory(deep_gemm)
 endif()
 
 add_subdirectory(plugins)

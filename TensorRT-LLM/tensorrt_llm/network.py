@@ -15,12 +15,17 @@
 import collections
 import contextlib
 import hashlib
+import inspect
 import weakref
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, OrderedDict, Set, Tuple
+from pathlib import Path
+from typing import (Any, Dict, Iterable, List, Optional, OrderedDict, Set,
+                    Tuple, Union)
 
 import numpy as np
+import onnx
+import onnx_graphsurgeon as gs
 import tensorrt as trt
 
 from tensorrt_llm.module import Module
@@ -122,7 +127,7 @@ class Network(object):
         # intentionally use **kwargs, user should never call this ctor directly
         # use Builder.create_network() instead
 
-        # Holds the removed layers and disable them in graph rewritings and other phases.
+        # Holds the removed layers and disable them in graph rewriting and other phases.
         # This is a hacky way since INetwork python API doesn't provide a way to remove a layer.
         # TODO: remove this when TensorRT provides a better way to remove a layer
         self._removed_layers: Set[str] = set()
@@ -131,6 +136,7 @@ class Network(object):
 
         from .graph_rewriting import FLayerInfoMemo
         self.flayer_memo = FLayerInfoMemo()  # holds the functional metadata
+        self._parameter_tensors = {}  # holds the parameter tensors
 
     def _init(self, trt_network):
         self._trt_network = trt_network
@@ -163,6 +169,17 @@ class Network(object):
                 np.copyto(weights, values, casting='no')
             else:
                 Parameter.xavier_init(weights)
+
+    @property
+    def parameter_tensors(self):
+        return self._parameter_tensors
+
+    def get_parameter_tensor(self, param):
+        return self.parameter_tensors.get(param, None)
+
+    def set_parameter_tensor(self, param, tensor):
+        assert param not in self.parameter_tensors
+        self.parameter_tensors[param] = tensor
 
     @property
     def dtype(self) -> trt.DataType:
@@ -208,6 +225,7 @@ class Network(object):
             shape=shape,
             dtype=dtype,
         )
+        assert tensor.trt_tensor is not None, f"Couldn't create TRT tensor for {name} {dtype} {shape}"
         if dim_range is not None:
             logger.debug(
                 f'Add input: {name}, shape: {shape}, dtype: {dtype}, dimension names:{list(dim_range.keys())}'
@@ -222,12 +240,12 @@ class Network(object):
         from .functional import cast
 
         # In strongly_typed, if tensor output is not the same, add a cast
-        if self.strongly_typed:
+        if dtype is not None and self.strongly_typed:
             tensor = cast(tensor, dtype)
         self.trt_network.mark_output(tensor.trt_tensor)
         tensor.trt_tensor.name = name
         if not self.strongly_typed:
-            tensor.trt_tensor.dtype = dtype
+            tensor.trt_tensor.dtype = dtype or tensor.trt_tensor.dtype
         logger.debug(f'Mark output: {name}, dtype: {dtype}')
 
     def set_named_parameters(self, named_parameters):
@@ -241,6 +259,22 @@ class Network(object):
         original_layer_name = layer.name
         layer_name = str(layer.type).split('.')[-1]
         current_module = self._module_call_stack.get_current_module()
+
+        func_stack = []
+        frame = inspect.currentframe().f_back.f_back
+        while frame:
+            func_name = frame.f_code.co_name
+            line_num = frame.f_lineno
+            if func_name == "forward":
+                break
+            func_stack.insert(0, f"{func_name}_L{line_num}")
+            if len(func_stack) >= 10:
+                # NOTE: TRT error messages has a character limit.
+                #       Limiting to only 10 levels helps retain
+                #       the true error message from TRT.
+                break
+            frame = frame.f_back
+        current_module = f"{current_module}.{'.'.join(func_stack)}"
 
         if layer.type == trt.LayerType.PLUGIN_V2:
             layer_name = '_'.join(
@@ -265,6 +299,9 @@ class Network(object):
                 if plugin_info is not None:
                     set_plugin_info(self.trt_network, layer.name, plugin_info)
                     delete_plugin_info(self.trt_network, original_layer_name)
+
+        # Set layer metadata to the same as the layer name so that it can show up in NVTX.
+        layer.metadata = layer.name
 
     def register_ndarray(self, ndarray: np.ndarray) -> None:
         ''' When the functional APIs need to create local numpy array and use as weights for constant or other layers,
@@ -404,7 +441,7 @@ class Network(object):
             assert layer, "Invalid layer name"
             yield layer
 
-    def to_dot(self, path=None) -> Optional[str]:
+    def to_dot(self, path: Union[str, Path] = None) -> Optional[str]:
         '''
         Get a graphviz representation of the network.
 
@@ -427,8 +464,10 @@ class Network(object):
             )
             return
 
-        dot = graphviz.Digraph(comment='TensorRT Graph',
-                               format=format if format != 'text' else None)
+        dot = graphviz.Digraph(
+            comment=
+            f'TensorRT Graph of {self._get_network_hash(lightweight=False)}',
+            format=format if format != 'text' else None)
 
         inputs_names = set([x.name for x in self.get_inputs()])
         output_names = set([x.name for x in self.get_outputs()])
@@ -469,10 +508,12 @@ class Network(object):
 
             return tensor_to_alias[tensor]
 
-        def create_tensor_node(tensor: str):
+        def create_tensor_node(tensor: str, dtype=None, shape=None):
             tensor_alias = get_alias(tensor, tensor_id)
             if tensor_alias not in nodes:
-                dot.node(tensor_alias, tensor_alias, **node_style)
+                dot.node(tensor_alias,
+                         str(dtype) + "\n" + tensor_alias + "\n" + str(shape),
+                         **node_style)
                 nodes.add(tensor_alias)
             return tensor_alias
 
@@ -482,18 +523,300 @@ class Network(object):
                 nodes.add(layer)
 
         for tensor, layer in state.tensor_to_producer.items():
-            tensor_alias = create_tensor_node(tensor.name)
+            tensor_alias = create_tensor_node(tensor.name, tensor.dtype,
+                                              tensor.shape)
             create_layer_node(layer.name)
             dot.edge(layer.name, tensor_alias)
         for tensor, layers in state.tensor_to_consumers.items():
-            tensor_alias = create_tensor_node(tensor.name)
+            tensor_alias = create_tensor_node(tensor.name, tensor.dtype,
+                                              tensor.shape)
             for layer in layers:
                 create_layer_node(layer.name)
                 dot.edge(tensor_alias, layer.name)
 
         if format == "text":
             return dot.source
-        dot.render(path)
+        dot.save(path)
+
+    def to_onnx(self, path: str = None) -> None:
+        '''
+        Export the network into a "ONNX-like" file for visualization.
+
+        Parameters:
+            path: the path to the output file
+        '''
+        if path is None:
+            return
+
+        network = self.trt_network
+        b_onnx_type = True  # Use ONNX style operator names
+
+        def layer_type_to_class(layer: trt.ILayer = None) -> trt.ILayer:
+            '''
+            Convert trt.ILayer into a exact TensorRT layer
+            '''
+            layer_type_name = str(layer.type)[10:]
+            # Some special cases
+            if layer_type_name == "ELEMENTWISE":
+                return trt.IElementWiseLayer
+            if layer_type_name == "LRN":
+                return trt.ILRNLayer
+            if layer_type_name == "NMS":
+                return trt.INMSLayer
+            if layer_type_name == "PARAMETRIC_RELU":
+                return trt.IParametricReLULayer
+            if layer_type_name == "PLUGIN":
+                return None  # IPluginLayer is not supported any more
+            if layer_type_name == "RAGGED_SOFTMAX":
+                return trt.IRaggedSoftMaxLayer
+            if layer_type_name == "SOFTMAX":
+                return trt.ISoftMaxLayer
+            if layer_type_name == "TOPK":
+                return trt.ITopKLayer
+
+            # general cases, e.g. MATRIX_MULTIPLY -> MatrixMultiply
+            name = "".join(name[0] + name[1:].lower()
+                           for name in layer_type_name.split("_"))
+            return trt.__builtins__["getattr"](trt, f"I{name}Layer")
+
+        def convert_type_to_onnx(node_type: str = "",
+                                 attribution: OrderedDict = OrderedDict()):
+            '''
+            Convert layer names of TensorRT style into ONNX style
+            '''
+            if node_type == "ACTIVATION":
+                convert_list = {
+                    "RELU": "Relu",
+                    "SIGMOID": "Sigmoid",
+                    "TANH": "Tanh",
+                    "LEAKY_RELU": "LeakyRelu",
+                    "ELU": "Elu",
+                    "SELU": "Selu",
+                    "SOFTSIGN": "Softsign",
+                    "SOFTPLUS": "Softplus",
+                    "CLIP": "Clip",
+                    "HARD_SIGMOID": "HardSigmoid",
+                    "SCALED_TANH": "ScaledTanh",
+                    "THRESHOLDED_RELU": "ThresholdedRelu",
+                }
+                # No corresponding operator for GELU_ERF, GELU_TANH
+                if "algo-type" in attribution.keys() and attribution[
+                        "algo-type"].split(".")[-1] in convert_list.keys():
+                    return convert_list[attribution["algo-type"].split(".")[-1]]
+                return node_type
+            if node_type == "CAST":
+                return "Cast"
+            if node_type == "CONCATENATION":
+                return "Concat"
+            if node_type == "CONSTANT":
+                return "Constant"
+            if node_type == "CONVOLUTION":
+                return "Conv"
+            if node_type == "DECONVOLUTION":
+                return "Deconv"
+            if node_type == "ELEMENTWISE":
+                convert_list = {
+                    "SUM": "Add",
+                    "PROD": "Mul",
+                    "MAX": "Max",
+                    "MIN": "Min",
+                    "SUB": "Sub",
+                    "DIV": "Div",
+                    "POW": "Pow",
+                    "AND": "And",
+                    "OR": "Or",
+                    "XOR": "Xor",
+                    "EQUAL": "Equal",
+                    "GREATER": "Greater",
+                    "LESS": "Less",
+                }
+                if "op" in attribution.keys() and attribution["op"].split(
+                        ".")[-1] in convert_list.keys():
+                    return convert_list[attribution["op"].split(".")[-1]]
+                return node_type
+            if node_type == "GATHER":
+                return "Gather"
+            if node_type == "LOOP":
+                return "Loop"
+            if node_type == "MATRIX_MULTIPLY":
+                return "Gemm"
+            if node_type == "POOLING":
+                convert_list = {"MAX": "MaxPool", "AVERAGE": "AveragePool"}
+                if "algo-type" in attribution.keys() and attribution[
+                        "algo-type"].split(".")[-1] in convert_list.keys():
+                    return convert_list[attribution["algo-type"].split(".")[-1]]
+                return node_type
+            if node_type == "REDUCE":
+                convert_list = {
+                    "SUM": "ReduceSum",
+                    "PROD": "ReduceProd",
+                    "MAX": "ReduceMax",
+                    "MIN": "ReduceMin",
+                    "AVG": "ReduceMean",
+                }
+                if "op" in attribution.keys() and attribution["op"].split(
+                        ".")[-1] in convert_list.keys():
+                    return convert_list[attribution["op"].split(".")[-1]]
+                return node_type
+            if node_type == "SELECT":
+                return "Where"
+            if node_type == "SHUFFLE":
+                return "Reshape"
+            if node_type == "SHAPE":
+                return "Shape"
+            if node_type == "SLICE":
+                return "Slice"
+            if node_type == "SOFTMAX":
+                return "Softmax"
+            if node_type == "TOPK":
+                return "TopK"
+            if node_type == "UNARY":
+                convert_list = {"SQRT": "Sqrt", "NOT": "Not"}
+                if "op" in attribution.keys() and attribution["op"].split(
+                        ".")[-1] in convert_list.keys():
+                    return convert_list[attribution["op"].split(".")[-1]]
+                return node_type
+            return node_type
+
+        def add_node_for_trt_network(
+            graph: gs.Graph = None,
+            node_name: str = "",
+            node_type: str = "",
+            input_list: List[gs.Variable] = [],
+            attribution: OrderedDict = OrderedDict(),
+            name_list: Union[str, List[str]] = "",
+            datatype_list: Union[np.dtype, List[np.dtype]] = [],
+            shape_list: Union[list, List[list]] = [],
+            number: int = 0,
+            b_onnx_type: bool = False,
+        ) -> Tuple[gs.Variable, int]:
+            '''
+            Simplify version of function `add_node`, and we do some beautify to it.
+            '''
+            if isinstance(name_list, list) or isinstance(
+                    datatype_list, list) or isinstance(
+                        shape_list, list):  # Case of multi-output
+                assert len(name_list) == len(datatype_list)
+                assert len(name_list) == len(shape_list)
+            else:  # Case of single-output
+                name_list = [name_list]
+                datatype_list = [datatype_list]
+                shape_list = [shape_list]
+
+            n_output = len(name_list)
+            output_list = []
+            for i in range(n_output):
+                tensor = gs.Variable(name_list[i], datatype_list[i],
+                                     shape_list[i])
+                output_list.append(tensor)
+
+            if b_onnx_type:
+                node_type = convert_type_to_onnx(node_type, attribution)
+
+            node = gs.Node(node_type,
+                           node_name,
+                           inputs=input_list,
+                           outputs=output_list,
+                           attrs=attribution)
+            graph.nodes.append(node)  # Update graph inside `add_node`
+
+            if len(output_list) == 1:  # Case of single-output
+                output_list = output_list[0]
+            return output_list, number + 1
+
+        graph = gs.Graph(nodes=[], inputs=[], outputs=[])
+        graph.name = "" if network.name == "Unnamed Network 0" else network.name
+        n = 0
+
+        # mapping from TRT tensor (trt.ITensor) to GS tensor (gs.Variable)
+        global_tensor_map = {}
+
+        for i in range(network.num_inputs):
+            trt_tensor = network.get_input(i)
+            gs_tensor = gs.Variable(trt_tensor.name,
+                                    trt.nptype(trt_tensor.dtype),
+                                    trt_tensor.shape)
+            global_tensor_map[trt_tensor] = gs_tensor
+            if gs_tensor not in graph.inputs:
+                graph.inputs.append(gs_tensor)
+
+        for i in range(network.num_layers):
+            layer = network.get_layer(i)
+
+            input_tensor_list = []
+            for j in range(layer.num_inputs):
+                trt_tensor = layer.get_input(j)
+                if trt_tensor is None:  # Useful for constant layer
+                    gs_tensor = None
+                elif trt_tensor in global_tensor_map.keys(
+                ):  # already in the map
+                    gs_tensor = global_tensor_map[trt_tensor]
+                else:
+                    logger.debug(
+                        f"[ExportONNX]Layer input tensor not in global_tensor_map: {trt_tensor.name}"
+                    )  # ■
+                    gs_tensor = gs.Variable(trt_tensor.name,
+                                            trt.nptype(trt_tensor.dtype),
+                                            trt_tensor.shape)
+                    global_tensor_map[trt_tensor] = gs_tensor
+                input_tensor_list.append(gs_tensor)
+
+            output_name_list = []
+            output_datatype_list = []
+            output_shape_list = []
+            for i in range(layer.num_outputs):
+                trt_tensor = layer.get_output(i)
+                # Don't do this check because we need this trt_tensor to overwrite the placeholder tensor in ■
+                # if trt_tensor in global_tensor_map.keys():
+                #     gs_tensor = global_tensor_map[trt_tensor]
+                output_name_list.append(trt_tensor.name)
+                output_datatype_list.append(trt.nptype(trt_tensor.dtype))
+                output_shape_list.append(trt_tensor.shape)
+
+            attr = OrderedDict()
+            # Set attribution of ILayer
+            for key in dir(layer):
+                if not (key.startswith("_")
+                        or callable(layer.__getattribute__(key))):
+                    attr[key] = str(layer.__getattribute__(key))
+            # Set attribution of exact layer type
+            layer.__class__ = layer_type_to_class(layer)
+            for key in dir(layer):
+                if key in dir(trt.ILayer) and key != "type":
+                    continue
+                if key == "type" and not isinstance(layer.type, trt.LayerType):
+                    attr["algo-type"] = str(layer.type)
+                    continue
+                value = layer.__getattribute__(key)
+                if isinstance(value, np.ndarray):
+                    # Convert all attributions into string besides weights
+                    value = value.astype(np.float32)  # In case of overflow
+                    ss = f"shape={value.shape}, SumAbs={np.sum(abs(value)):.5e}, Var={np.var(value):.5f}, "
+                    ss += f"Max={np.max(value):.5f}, Min={np.min(value):.5f}, SAD={np.sum(np.abs(np.diff(value.reshape(-1)))):.5f}, "
+                    ss += f"[:5]={value.reshape(-1)[:5]}, [-5:]={value.reshape(-1)[-5:]}"
+                    attr[key] = ss
+                else:
+                    attr[key] = str(value)
+
+            output_tensor_list, n = add_node_for_trt_network(graph, layer.name, attr["type"][10:], input_tensor_list, attr, \
+                output_name_list, output_datatype_list, output_shape_list, n, b_onnx_type)
+
+            if layer.num_outputs == 1:
+                global_tensor_map[layer.get_output(0)] = output_tensor_list
+            else:
+                for i in range(layer.num_outputs):
+                    global_tensor_map[layer.get_output(
+                        i)] = output_tensor_list[i]
+
+        for i in range(network.num_outputs):
+            gs_tensor = global_tensor_map[network.get_output(i)]
+            if gs_tensor not in graph.outputs:
+                graph.outputs.append(gs_tensor)
+
+        onnx.save(gs.export_onnx(graph),
+                  path + "/network.onnx",
+                  save_as_external_data=False)
+        return
 
     def _get_graph(self) -> "Network._GraphState":
         '''
@@ -504,7 +827,7 @@ class Network(object):
         '''
         return self._get_graph_impl(self._get_network_hash())
 
-    #TODO: tali, using one LRU cache here can cause the Network object to be leaked, need a way to speed this function w/o using global lru cache.
+    #TODO: using one LRU cache here can cause the Network object to be leaked, need a way to speed this function w/o using global lru cache.
     def _get_graph_impl(self, network_hash: bytes) -> "Network._GraphState":
         graph = Network._GraphState()
         graph.build(self)

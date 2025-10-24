@@ -17,7 +17,14 @@
 
 #pragma once
 
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-braces"
+#endif
 #include <nvtx3/nvtx3.hpp>
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 #include <array>
 
@@ -41,4 +48,6 @@ inline nvtx3::color nextColor()
 
 } // namespace tensorrt_llm::common::nvtx
 
-#define NVTX3_SCOPED_RANGE(range) ::nvtx3::scoped_range range##_range(::tensorrt_llm::common::nvtx::nextColor(), #range)
+#define NVTX3_SCOPED_RANGE_WITH_NAME(range, name)                                                                      \
+    ::nvtx3::scoped_range range(::tensorrt_llm::common::nvtx::nextColor(), name)
+#define NVTX3_SCOPED_RANGE(range) NVTX3_SCOPED_RANGE_WITH_NAME(range##_range, #range)

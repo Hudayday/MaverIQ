@@ -12,19 +12,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from typing import Optional, Union
 
 from ..._utils import pad_vocab_size
 from ...functional import Tensor, allreduce, recv, send
 from ...layers import (MLP, Attention, AttentionMaskType, ColumnLinear,
                        Embedding, LayerNorm)
+from ...mapping import Mapping
 from ...module import Module
 from ..modeling_utils import (DecoderLayerList, DecoderModelForCausalLM,
-                              PretrainedConfig)
+                              QuantConfig)
+from .config import FalconConfig
+from .convert import load_weights_from_hf_by_shard, load_weights_from_hf_model
 
 
 class FalconDecoderLayer(Module):
 
-    def __init__(self, config: PretrainedConfig, layer_idx: int):
+    def __init__(self, config: FalconConfig, layer_idx: int):
         super().__init__()
         self.layer_idx = layer_idx
         self.config = config
@@ -42,14 +46,20 @@ class FalconDecoderLayer(Module):
 
         self.new_decoder_architecture = config.new_decoder_architecture
         self.parallel_attn = config.parallel_attention
+        self.num_ln_in_parallel_attn = config.num_ln_in_parallel_attn
+        if self.num_ln_in_parallel_attn is None and self.new_decoder_architecture:
+            self.num_ln_in_parallel_attn = 2
         if self.is_parallel_attention:
             # Not to apply allreduce inside the Attention/MLP layers.
             # allreduce applies after those layer.
             tp_group = None
+        layers_range = config.mapping.pp_layers(config.num_hidden_layers)
+        local_layer_idx = layer_idx - layers_range[0]
         self.attention = Attention(
-            hidden_size,
-            config.num_attention_heads,
-            config.num_key_value_heads,
+            local_layer_idx=local_layer_idx,
+            hidden_size=hidden_size,
+            num_attention_heads=config.num_attention_heads,
+            num_kv_heads=config.num_key_value_heads,
             max_position_embeddings=config.max_position_embeddings,
             attention_mask_type=AttentionMaskType.causal,
             dtype=dtype,
@@ -58,12 +68,13 @@ class FalconDecoderLayer(Module):
             tp_rank=tp_rank,
             bias=config.bias,
             position_embedding_type=config.position_embedding_type,
-            quant_mode=config.quant_mode,
+            rotary_embedding_base=config.rotary_base,
+            quant_mode=config.quantization.quant_mode,
         )
 
         mlp_hidden_size = hidden_size * 4 if config.intermediate_size is None else config.intermediate_size
 
-        if self.new_decoder_architecture:
+        if self.new_decoder_architecture and self.num_ln_in_parallel_attn == 2:
             # Layernorm before MLP.
             self.mlp_layernorm = LayerNorm(normalized_shape=hidden_size,
                                            eps=layernorm_epsilon,
@@ -78,7 +89,7 @@ class FalconDecoderLayer(Module):
             bias=config.bias,
             tp_group=tp_group,
             tp_size=tp_size,
-            quant_mode=config.quant_mode,
+            quant_mode=config.quantization.quant_mode,
         )
         if self.is_parallel_attention:
             self.post_layernorm = None
@@ -100,7 +111,7 @@ class FalconDecoderLayer(Module):
 
         residual = hidden_states
 
-        if self.new_decoder_architecture:
+        if self.new_decoder_architecture and self.num_ln_in_parallel_attn == 2:
             mlp_ln_output = self.mlp_layernorm(hidden_states)
         hidden_states = self.input_layernorm(hidden_states)
         input_ln_output = hidden_states
@@ -120,8 +131,12 @@ class FalconDecoderLayer(Module):
                 hidden_states = residual + attention_output
                 residual = hidden_states
                 hidden_states = self.post_layernorm(hidden_states)
-        else:
+        elif self.num_ln_in_parallel_attn == 2:
             hidden_states = mlp_ln_output
+
+        if (self.new_decoder_architecture and self.parallel_attn
+                and self.num_ln_in_parallel_attn == 1):
+            hidden_states = input_ln_output
 
         hidden_states = self.mlp(hidden_states)
 
@@ -139,23 +154,13 @@ class FalconDecoderLayer(Module):
 
 class FalconModel(Module):
 
-    def __init__(self, config: PretrainedConfig):
+    def __init__(self, config: FalconConfig):
         super().__init__()
         self.config = config
         if config.mapping.is_first_pp_rank():
-            if config.use_parallel_embedding:
-                self.vocab_embedding = Embedding(
-                    config.vocab_size,
-                    config.hidden_size,
-                    dtype=config.dtype,
-                    tp_group=config.mapping.tp_group,
-                    tp_size=config.mapping.tp_size,
-                    sharding_dim=config.embedding_sharding_dim,
-                    tp_rank=config.mapping.tp_rank)
-            else:
-                self.vocab_embedding = Embedding(config.vocab_size,
-                                                 config.hidden_size,
-                                                 dtype=config.dtype)
+            self.vocab_embedding = Embedding(config.vocab_size,
+                                             config.hidden_size,
+                                             dtype=config.dtype)
 
         self.layers = DecoderLayerList(FalconDecoderLayer, config)
         if config.mapping.is_last_pp_rank():
@@ -170,9 +175,6 @@ class FalconModel(Module):
                 kv_cache_params=None,
                 attention_params=None,
                 hidden_states=None):
-        if use_cache:
-            presents = []
-
         if self.config.mapping.is_first_pp_rank():
             hidden_states = self.vocab_embedding(input_ids)
         else:
@@ -200,25 +202,22 @@ class FalconModel(Module):
 
 
 class FalconForCausalLM(DecoderModelForCausalLM):
+    config_class = FalconConfig
 
-    def __init__(self, config: PretrainedConfig):
+    def __init__(self, config: FalconConfig):
         self.check_config(config)
         transformer = FalconModel(config)
-        vocab_size_padded = pad_vocab_size(config.vocab_size,
-                                           config.mapping.tp_size)
-        if config.mapping.is_last_pp_rank():
-            share_weight = None
-            if config.share_embedding_table:
-                share_weight = transformer.vocab_embedding.weight
 
+        if config.mapping.is_last_pp_rank():
+            vocab_size_padded = pad_vocab_size(config.vocab_size,
+                                               config.mapping.tp_size)
             lm_head = ColumnLinear(config.hidden_size,
                                    vocab_size_padded,
                                    bias=False,
                                    dtype=config.dtype,
                                    tp_group=config.mapping.tp_group,
                                    tp_size=config.mapping.tp_size,
-                                   gather_output=True,
-                                   share_weight=share_weight)
+                                   gather_output=True)
         else:
             lm_head = None
         super().__init__(config, transformer, lm_head)
@@ -227,3 +226,48 @@ class FalconForCausalLM(DecoderModelForCausalLM):
         config.set_if_not_exist('bias', True)
         config.set_if_not_exist('new_decoder_architecture', False)
         config.set_if_not_exist('parallel_attention', False)
+
+    @classmethod
+    def from_hugging_face(
+            cls,
+            hf_model_or_dir: Union[str, 'transformers.PreTrainedModel'],
+            dtype: str = 'auto',
+            mapping: Optional[Mapping] = None,
+            quant_config: Optional[QuantConfig] = None,
+            **kwargs):
+        ''' Create a FalconForCausalLM object from give parameters
+        '''
+        import transformers
+
+        load_by_shard = kwargs.pop('load_by_shard', False)
+        # load_model_on_cpu is ignored here, since specify target device_map will fail when workers > 1.
+
+        assert hf_model_or_dir is not None
+        use_preloading = isinstance(hf_model_or_dir,
+                                    transformers.PreTrainedModel)
+        if use_preloading:
+            hf_model = hf_model_or_dir
+            hf_config_or_dir = hf_model.config
+        else:
+            hf_model_dir = hf_model_or_dir
+            hf_config_or_dir = hf_model_or_dir
+
+        config = FalconConfig.from_hugging_face(hf_config_or_dir,
+                                                dtype=dtype,
+                                                mapping=mapping,
+                                                quant_config=quant_config,
+                                                **kwargs)
+
+        if use_preloading:
+            assert not load_by_shard
+            weights = load_weights_from_hf_model(hf_model, config)
+        elif load_by_shard:
+            weights = load_weights_from_hf_by_shard(hf_model_dir, config)
+        else:
+            hf_model = transformers.AutoModelForCausalLM.from_pretrained(
+                hf_model_dir, torch_dtype='auto')
+            weights = load_weights_from_hf_model(hf_model, config)
+
+        model = cls(config)
+        model.load(weights)
+        return model

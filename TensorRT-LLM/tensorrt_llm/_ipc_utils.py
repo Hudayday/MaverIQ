@@ -14,32 +14,38 @@
 # limitations under the License.
 import array
 import struct
-from contextlib import contextmanager
+import sys
 from typing import List, Tuple
 
-from cuda import cudart
+from cuda import cuda, cudart
 from cuda.cudart import cudaError_t
 
+from ._utils import mpi_comm
+from .logger import logger
 from .mapping import Mapping
 
 
-def _raise_if_error(error: cudaError_t):
-    if error != cudaError_t.cudaSuccess:
-        raise RuntimeError(error)
+def _raise_if_error(error: cudaError_t | cuda.CUresult):
+    if isinstance(error, cudaError_t):
+        if error != cudaError_t.cudaSuccess:
+            raise RuntimeError(f"CUDA Runtime API error: {repr(error)}")
+    if isinstance(error, cuda.CUresult):
+        if error != cuda.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"CUDA Driver API error: {repr(error)}")
 
 
-@contextmanager
-def peer_access(mapping: Mapping):
-    set_peer_access(mapping, True)
-    try:
-        yield
-    finally:
-        set_peer_access(mapping, False)
+def can_access_peer(mapping: Mapping) -> bool:
+    src_node = mapping.local_rank
 
+    for rank in mapping.tp_group:
+        dest_node = mapping.get_local_rank(rank)
 
-def set_peer_access(mapping: Mapping, enabled: bool = True):
-    src_node = mapping.rank
-    for dest_node in mapping.tp_group:
+        # Early exit if devices are on different nodes
+        if mapping.get_node_rank(rank) != mapping.node_rank:
+            logger.info(f"Detect inter-node TP between rank {mapping.rank} and rank {rank}")
+            return False
+
+        # Skip if same device
         if dest_node == src_node:
             continue
 
@@ -47,33 +53,31 @@ def set_peer_access(mapping: Mapping, enabled: bool = True):
         _raise_if_error(error)
 
         if result == 0:
-            raise RuntimeError(
-                f"Can't enable access between nodes {src_node} and {dest_node}")
+            logger.info(
+                f"cudaDeviceCanAccessPeer failed for device: {src_node} peerDevice: {dest_node}"
+            )
+            return False
 
-        if enabled:
-            cudart.cudaDeviceEnablePeerAccess(dest_node, 0)
-        else:
-            cudart.cudaDeviceDisablePeerAccess(dest_node)
-        error = cudart.cudaGetLastError()[0]
-        if error not in [
-                cudaError_t.cudaSuccess,
-                cudaError_t.cudaErrorPeerAccessAlreadyEnabled,
-                cudaError_t.cudaErrorPeerAccessNotEnabled
-        ]:
-            raise RuntimeError(error)
+    return True
 
 
-class IpcMemory():
+class IpcMemory:
+    # WARNING: Must in sync with FLAGS_SIZE in cpp/include/tensorrt_llm/runtime/ipcUtils.h
+    # (Max all reduce blocks + 1) * sizeof(int)
+    IPC_BARRIERS_SIZE_PER_GPU = (24 + 1) * 4
 
-    IPC_BARRIERS_SIZE_PER_GPU = 25 * 4  # Max all reduce blocks * sizeof(float)
-
-    def __init__(self, mapping, size):
+    def __init__(self, mapping: Mapping, size: int, open_ipc: bool = True):
         self.mapping = mapping
-        self.peer_ptrs, self.local_ptr = IpcMemory.open_ipc_memory(
-            self.mapping, size, True)
+        self.open_ipc = open_ipc and mapping.tp_size <= mapping.gpus_per_node
+        if self.open_ipc:
+            self.peer_ptrs, self.local_ptr = IpcMemory.open_ipc_memory(self.mapping, size, True)
+        else:
+            self.peer_ptrs = [0] * mapping.tp_size
+            self.local_ptr = 0
 
     def __del__(self):
-        IpcMemory.close_ipc_memory(self.mapping, self.peer_ptrs)
+        if not sys.is_finalizing() and self.open_ipc:
+            IpcMemory.close_ipc_memory(self.mapping, self.peer_ptrs)
 
     def serialize(self) -> List[int]:
         buffer = bytes(0)
@@ -83,20 +87,30 @@ class IpcMemory():
         return array.array("Q", buffer).tolist()
 
     @staticmethod
-    def open_ipc_memory(mapping: Mapping,
-                        size: int,
-                        set_to_zero: bool = False) -> Tuple[List[int], int]:
-        """ Allocates a buffer with the given *size* on each GPU. Then, enables IPC communication between TP groups.
+    def open_ipc_memory(
+        mapping: Mapping, size: int, set_to_zero: bool = False
+    ) -> Tuple[List[int], int]:
+        """Allocates a buffer with the given *size* on each GPU. Then, enables IPC communication between TP groups.
         Returns a list of buffer pointers, buffers[i] is a handle to the corresponding buffer residing on GPU #i.
         Call close_ipc_handle with the *buffer*.
         """
-        from mpi4py import MPI
-        comm = MPI.COMM_WORLD.Split(mapping.pp_rank, mapping.tp_rank)
 
-        error, local_ptr = cudart.cudaMalloc(size)
+        def align_size(size, alignment):
+            if (size % alignment) != 0:
+                size += alignment - (size % alignment)
+            return size
+
+        comm = mpi_comm().Split(
+            mapping.pp_rank * mapping.cp_size + mapping.cp_rank, mapping.tp_rank
+        )
+
+        # see allocateIpcMemory in cpp/tensorrt_llm/runtime/ipcUtils.cpp for alignment reason
+        # 1 << 21 is 2MB
+        aligned_size = align_size(size, 1 << 21)
+        error, local_ptr = cudart.cudaMalloc(aligned_size)
         _raise_if_error(error)
         if set_to_zero:
-            _raise_if_error(cudart.cudaMemset(local_ptr, 0, size)[0])
+            _raise_if_error(cudart.cudaMemset(local_ptr, 0, aligned_size)[0])
         error, local_handle = cudart.cudaIpcGetMemHandle(local_ptr)
         _raise_if_error(error)
 
@@ -113,7 +127,8 @@ class IpcMemory():
                 peer_ptrs.append(local_ptr)
             else:
                 error, ptr = cudart.cudaIpcOpenMemHandle(
-                    handle, cudart.cudaIpcMemLazyEnablePeerAccess)
+                    handle, cudart.cudaIpcMemLazyEnablePeerAccess
+                )
                 _raise_if_error(error)
                 peer_ptrs.append(ptr)
 

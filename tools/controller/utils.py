@@ -47,18 +47,46 @@ DEFAULT_PROMPT_TEMPLATES = {
 
 
 def read_model_name(engine_dir: str):
-    engine_version = tensorrt_llm.runtime.engine.get_engine_version(engine_dir)
+    """
+    TensorRT-LLM 1.0 compatible version.
+    Older call to tensorrt_llm.runtime.engine.get_engine_version() was removed.
+    We now read model metadata directly from engine.json or config.json.
+    """
+    engine_version = None  # TRT-LLM 1.0
 
-    with open(Path(engine_dir) / "config.json", 'r') as f:
-        config = json.load(f)
+    # trt llm 1.0 engine.json
+    engine_json = Path(engine_dir) / "engine.json"
+    if not engine_json.exists():
+        # encoder-decoder type: read from decoder/engine.json
+        engine_json = Path(engine_dir) / "decoder" / "engine.json"
 
-    if engine_version is None:
-        return config['builder_config']['name'], None
+    model_arch, model_version = None, None
 
-    model_arch = config['pretrained_config']['architecture']
-    model_version = None
-    if model_arch == 'ChatGLMForCausalLM':
-        model_version = config['pretrained_config']['chatglm_version']
+    if engine_json.exists():
+        try:
+            with open(engine_json, "r") as f:
+                meta = json.load(f)
+            bc = meta.get("builder_config", {})
+            model_arch = bc.get("model_name") or meta.get("model_name")
+            model_version = bc.get("model_version") or meta.get("version")
+            engine_version = meta.get("version", None)
+        except Exception as e:
+            print(f"[Warning] Failed to parse {engine_json}: {e}")
+
+    # old way reading from config.json
+    if model_arch is None:
+        cfg_path = Path(engine_dir) / "config.json"
+        if cfg_path.exists():
+            with open(cfg_path, "r") as f:
+                config = json.load(f)
+            model_arch = config.get('builder_config', {}).get('name')
+            model_version = config.get('pretrained_config', {}).get('chatglm_version')
+
+    if model_arch is None:
+        model_arch = "unknown_model"
+    if model_version is None:
+        model_version = "unknown"
+
     return model_arch, model_version
 
 

@@ -20,431 +20,430 @@ import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from importlib.machinery import SourceFileLoader
 from multiprocessing import get_context
-from typing import Dict, Union
+from typing import Optional, Union
 
-import safetensors
 import torch
 
-from .._common import check_max_num_tokens
-from .._utils import str_dtype_to_torch, str_dtype_to_trt
-from ..builder import BuildConfig, Builder
-from ..graph_rewriting import optimize
-from ..logger import logger
-from ..models import MODEL_MAP, PretrainedConfig, PretrainedModel
-from ..models.modeling_utils import optimize_model
-from ..network import net_guard
-from ..plugin import PluginConfig, add_plugin_argument
-from ..quantization import QuantMode
-from ..runtime.engine import Engine, EngineConfig
-from ..version import __version__
+from tensorrt_llm._utils import (local_mpi_rank, local_mpi_size, mpi_barrier,
+                                 mpi_comm, mpi_rank, mpi_world_size)
+from tensorrt_llm.auto_parallel import infer_cluster_config
+from tensorrt_llm.auto_parallel.cluster_info import cluster_infos
+from tensorrt_llm.bindings import KVCacheType
+from tensorrt_llm.builder import BuildConfig, Engine, build
+from tensorrt_llm.logger import logger, severity_map
+from tensorrt_llm.lora_manager import LoraConfig, LoraManager
+from tensorrt_llm.models import MODEL_MAP, PretrainedConfig
+from tensorrt_llm.models.modeling_utils import SpeculativeDecodingMode
+from tensorrt_llm.plugin import PluginConfig, add_plugin_argument
+from tensorrt_llm.quantization.mode import QuantAlgo
+
+
+def enum_type(enum_class):
+
+    def parse_enum(value):
+        if isinstance(value, enum_class):
+            return value
+
+        if isinstance(value, str):
+            return enum_class.from_string(value)
+
+        valid_values = [e.name for e in enum_class]
+        raise argparse.ArgumentTypeError(
+            f"Invalid value '{value}' of type {type(value).__name__}. Expected one of {valid_values}"
+        )
+
+    return parse_enum
 
 
 def parse_arguments():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--checkpoint_dir', type=str, default=None)
-    parser.add_argument('--model_config', type=str, default=None)
-    parser.add_argument('--build_config', type=str, default=None)
-    parser.add_argument('--model_cls_file', type=str, default=None)
-    parser.add_argument('--model_cls_name', type=str, default=None)
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument(
-        '--timing_cache',
+        '--checkpoint_dir',
         type=str,
-        default='model.cache',
-        help=
-        'The path of to read timing cache from, will be ignored if the file does not exist'
-    )
-    parser.add_argument('--log_level', type=str, default='info')
+        default=None,
+        help="The directory path that contains TensorRT LLM checkpoint.")
     parser.add_argument(
-        '--profiling_verbosity',
+        '--model_config',
         type=str,
-        default='layer_names_only',
-        choices=['layer_names_only', 'detailed', 'none'],
-        help=
-        'The profiling verbosity for the generated TRT engine. Set to detailed can inspect tactic choices and kernel parameters.'
-    )
-    parser.add_argument('--enable_debug_output',
-                        default=False,
-                        action='store_true')
+        default=None,
+        help="The file path that saves TensorRT LLM checkpoint config.")
+    parser.add_argument(
+        '--build_config',
+        type=str,
+        default=None,
+        help="The file path that saves TensorRT LLM build config.")
+    parser.add_argument(
+        '--model_cls_file',
+        type=str,
+        default=None,
+        help="The file path that defines customized TensorRT LLM model.")
+    parser.add_argument('--model_cls_name',
+                        type=str,
+                        default=None,
+                        help="The customized TensorRT LLM model class name.")
     parser.add_argument(
         '--output_dir',
         type=str,
         default='engine_outputs',
         help=
-        'The path to save the serialized engine files, timing cache file and model configs'
+        "The directory path to save the serialized engine files and engine config file."
     )
-    parser.add_argument('--workers',
+
+    parser.add_argument(
+        '--max_batch_size',
+        type=int,
+        default=BuildConfig.max_batch_size,
+        help="Maximum number of requests that the engine can schedule.")
+    parser.add_argument('--max_input_len',
                         type=int,
-                        default='1',
-                        help='The number of workers for building in parallel')
-    parser.add_argument('--max_batch_size', type=int, default=1)
-    parser.add_argument('--max_input_len', type=int, default=1024)
-    parser.add_argument('--max_output_len', type=int, default=1024)
-    parser.add_argument('--max_beam_width', type=int, default=1)
-    parser.add_argument('--max_num_tokens', type=int, default=None)
+                        default=BuildConfig.max_input_len,
+                        help="Maximum input length of one request.")
+    parser.add_argument(
+        '--max_seq_len',
+        '--max_decoder_seq_len',
+        dest='max_seq_len',
+        type=int,
+        default=BuildConfig.max_seq_len,
+        help="Maximum total length of one request, including prompt and outputs. "
+        "If unspecified, the value is deduced from the model config.")
+    parser.add_argument(
+        '--max_beam_width',
+        type=int,
+        default=BuildConfig.max_beam_width,
+        help="Maximum number of beams for beam search decoding.")
+    parser.add_argument(
+        '--max_num_tokens',
+        type=int,
+        default=BuildConfig.max_num_tokens,
+        help=
+        "Maximum number of batched input tokens after padding is removed in each batch. "
+        "Currently, the input padding is removed by default; "
+        "you may explicitly disable it by specifying ``--remove_input_padding disable``."
+    )
+    parser.add_argument(
+        '--opt_num_tokens',
+        type=int,
+        default=BuildConfig.opt_num_tokens,
+        help=
+        "Optimal number of batched input tokens after padding is removed in each batch "
+        "It equals to ``max_batch_size * max_beam_width`` by default, set this "
+        "value as close as possible to the actual number of tokens on your workload. "
+        "Note that this argument might be removed in the future.")
+    parser.add_argument(
+        '--max_encoder_input_len',
+        type=int,
+        default=BuildConfig.max_encoder_input_len,
+        help="Maximum encoder input length for enc-dec models. "
+        "Set ``max_input_len`` to 1 to start generation from decoder_start_token_id of length 1."
+    )
     parser.add_argument(
         '--max_prompt_embedding_table_size',
         '--max_multimodal_len',
         type=int,
-        default=0,
+        default=BuildConfig.max_prompt_embedding_table_size,
         help=
-        'Setting to a value > 0 enables support for prompt tuning or multimodal input.'
+        "Maximum prompt embedding table size for prompt tuning, or maximum multimodal input size for multimodal models. "
+        "Setting a value > 0 enables prompt tuning or multimodal input.")
+    parser.add_argument(
+        '--kv_cache_type',
+        default=argparse.SUPPRESS,
+        type=enum_type(KVCacheType),
+        help=
+        "Set KV cache type (continuous, paged, or disabled). For disabled case, KV cache is disabled and only context phase is allowed."
     )
     parser.add_argument(
-        '--use_fused_mlp',
+        '--paged_kv_cache',
+        type=str,
+        default=argparse.SUPPRESS,
+        help=
+        "Deprecated. Enabling this option is equvilient to ``--kv_cache_type paged`` for transformer based models."
+    )
+
+    parser.add_argument(
+        '--input_timing_cache',
+        type=str,
+        default=BuildConfig.input_timing_cache,
+        help=
+        "The file path to read the timing cache. This option is ignored if the file does not exist."
+    )
+    parser.add_argument('--output_timing_cache',
+                        type=str,
+                        default=BuildConfig.output_timing_cache,
+                        help="The file path to write the timing cache.")
+    parser.add_argument(
+        '--profiling_verbosity',
+        type=str,
+        default=BuildConfig.profiling_verbosity,
+        choices=['layer_names_only', 'detailed', 'none'],
+        help=
+        "The profiling verbosity for the generated TensorRT engine. Setting to detailed allows inspecting tactic choices and kernel parameters."
+    )
+    parser.add_argument(
+        '--strip_plan',
+        default=BuildConfig.use_strip_plan,
+        action='store_true',
+        help=
+        "Enable stripping weights from the final TensorRT engine under the assumption that the refit weights are identical to those provided at build time."
+    )
+    parser.add_argument('--weight_sparsity',
+                        default=BuildConfig.weight_sparsity,
+                        action='store_true',
+                        help="Enable weight sparsity.")
+    parser.add_argument(
+        '--weight_streaming',
+        default=BuildConfig.weight_streaming,
+        action='store_true',
+        help=
+        "Enable offloading weights to CPU and streaming loading at runtime.",
+    )
+    parser.add_argument(
+        '--fast_build',
         default=False,
         action='store_true',
         help=
-        'Enable horizontal fusion in GatedMLP, reduces layer input traffic and potentially improves performance. '
+        "Enable features for faster engine building. This may cause some performance degradation and is currently incompatible with int8/int4 quantization without plugin.",
+    )
+
+    parser.add_argument('--workers',
+                        type=int,
+                        default=1,
+                        help="The number of workers for building in parallel.")
+    parser.add_argument('--log_level',
+                        type=str,
+                        default='info',
+                        choices=severity_map.keys(),
+                        help="The logging level.")
+    parser.add_argument('--enable_debug_output',
+                        default=BuildConfig.enable_debug_output,
+                        action='store_true',
+                        help="Enable debug output.")
+    parser.add_argument(
+        '--visualize_network',
+        type=str,
+        default=None,
+        help=
+        "The directory path to export TensorRT Network as ONNX prior to Engine build for debugging."
     )
     parser.add_argument(
+        '--dry_run',
+        default=BuildConfig.dry_run,
+        action='store_true',
+        help=
+        "Run through the build process except the actual Engine build for debugging."
+    )
+    parser.add_argument('--monitor_memory',
+                        default=False,
+                        action='store_true',
+                        help="Enable memory monitor during Engine build.")
+
+    logits_parser = parser.add_argument_group("Logits arguments")
+    logits_parser.add_argument('--logits_dtype',
+                               type=str,
+                               default=None,
+                               choices=['float16', 'float32'],
+                               help="The data type of logits.")
+    logits_parser.add_argument('--gather_context_logits',
+                               action='store_true',
+                               default=False,
+                               help="Enable gathering context logits.")
+    logits_parser.add_argument('--gather_generation_logits',
+                               action='store_true',
+                               default=False,
+                               help="Enable gathering generation logits.")
+    logits_parser.add_argument(
         '--gather_all_token_logits',
         action='store_true',
         default=False,
-        help='Enable both gather_context_logits and gather_generation_logits')
-    parser.add_argument('--gather_context_logits',
-                        action='store_true',
-                        default=False,
-                        help='Gather context logits')
-    parser.add_argument('--gather_generation_logits',
-                        action='store_true',
-                        default=False,
-                        help='Gather generation logits')
-    parser.add_argument('--strongly_typed', action='store_true', default=False)
-    parser.add_argument('--builder_opt', type=int, default=None)
-    parser.add_argument('--logits_dtype',
-                        type=str,
-                        default=None,
-                        choices=['float16', 'float32'])
-    parser.add_argument('--weight_only_precision',
-                        type=str,
-                        default=None,
-                        choices=['int8', 'int4'])
-    parser.add_argument(
+        help=
+        "Enable both ``gather_context_logits`` and ``gather_generation_logits``."
+    )
+
+    lora_parser = parser.add_argument_group("LoRA arguments")
+    lora_parser.add_argument(
+        '--lora_dir',
+        type=str,
+        default=None,
+        nargs="+",
+        help="The directory of LoRA weights. "
+        "If multiple directories are provided, the first one is used for configuration."
+    )
+    lora_parser.add_argument('--lora_ckpt_source',
+                             type=str,
+                             default="hf",
+                             choices=["hf", "nemo"],
+                             help="The source type of LoRA checkpoint.")
+    lora_parser.add_argument(
+        '--lora_target_modules',
+        nargs='+',
+        default=None,
+        choices=LoraManager.LORA_MODULE_IDS.keys(),
+        help=
+        "The target module names that LoRA is applied. Only effective when ``lora_plugin`` is enabled."
+    )
+    lora_parser.add_argument(
+        '--max_lora_rank',
+        type=int,
+        default=64,
+        help="Maximum LoRA rank for different LoRA modules. "
+        "It is used to compute the workspace size of LoRA plugin.")
+
+    spec_parser = parser.add_argument_group("Speculative decoding arguments")
+    spec_parser.add_argument('--speculative_decoding_mode',
+                             default=None,
+                             choices=[
+                                 "draft_tokens_external", "lookahead_decoding",
+                                 "medusa", "explicit_draft_tokens", "eagle"
+                             ],
+                             help="Mode of speculative decoding.")
+    spec_parser.add_argument(
         '--max_draft_len',
         type=int,
         default=0,
         help=
-        'Maximum lengths of draft tokens for speculative decoding target model.'
+        "Maximum lengths of draft tokens for speculative decoding target model."
     )
 
-    plugin_config_parser = parser.add_argument_group("plugin_config")
+    autopp_parser = parser.add_argument_group("Auto parallel arguments")
+    autopp_parser.add_argument('--auto_parallel',
+                               type=int,
+                               default=1,
+                               help="MPI world size for auto parallel.")
+    autopp_parser.add_argument(
+        '--gpus_per_node',
+        type=int,
+        default=8,
+        help=
+        "Number of GPUs each node has in a multi-node setup. This is a cluster spec and can be greater/smaller than world size. "
+        "This option is only used for auto parallel specified with ``--auto_parallel``."
+    )
+    autopp_parser.add_argument(
+        '--cluster_key',
+        type=str,
+        default=None,
+        choices=cluster_infos.keys(),
+        help=
+        "Unique name for target GPU type. Inferred from current GPU type if not specified. "
+        "This option is only used for auto parallel specified with ``--auto_parallel``."
+    )
+
+    plugin_config_parser = parser.add_argument_group("Plugin config arguments")
     add_plugin_argument(plugin_config_parser)
-
-    args = parser.parse_args()
-    if args.gather_all_token_logits:
-        args.gather_context_logits = True
-        args.gather_generation_logits = True
-
-    return args
+    return parser
 
 
-def build_model(model: PretrainedModel,
-                build_config: BuildConfig,
-                use_refit: bool = False) -> Engine:
-    builder = Builder()
-    builder_config = builder.create_builder_config(
-        precision=model.config.dtype,
-        use_refit=use_refit,
-        int8=(model.config.quant_mode.has_act_or_weight_quant()
-              and not model.config.quant_mode.has_per_group_scaling())
-        or model.config.quant_mode.has_int8_kv_cache(),
-        strongly_typed=build_config.strongly_typed,
-        opt_level=build_config.builder_opt,
-        profiling_verbosity=build_config.profiling_verbosity,
-        quant_mode=model.config.quant_mode,
-        lora_target_modules=model.config.lora_target_modules if hasattr(
-            model.config, 'lora_target_modules') else [],
-        hf_modules_to_trtllm_modules=model.config.lora_target_modules
-        if hasattr(model.config, 'hf_modules_to_trtllm_modules') else [],
-        trtllm_modules_to_hf_modules=model.config.lora_target_modules
-        if hasattr(model.config, 'trtllm_modules_to_hf_modules') else [],
-        max_lora_rank=model.config.max_lora_rank if hasattr(
-            model.config, 'max_lora_rank') else 64,
-    )
+def build_model(
+    build_config: BuildConfig,
+    rank: int = 0,
+    ckpt_dir: str = None,
+    model_config: Union[str, PretrainedConfig] = None,
+    model_cls=None,
+    dry_run:
+    bool = False,  # return the modified BuildConfig without actually building the engine
+    **kwargs
+) -> Union[Engine, BuildConfig]:
+    model_config = copy.deepcopy(model_config)
 
-    network = builder.create_network()
-    network.plugin_config = build_config.plugin_config
-
-    use_weight_only = model.config.quant_mode.is_weight_only()
-    per_group = model.config.quant_mode.has_per_group_scaling()
-    use_smooth_quant = model.config.quant_mode.has_act_and_weight_quant()
-    disable_weight_only_quant_plugin = model.config.disable_weight_only_quant_plugin if hasattr(
-        model.config, 'disable_weight_only_quant_plugin') else False
-
-    if use_weight_only and not disable_weight_only_quant_plugin:
-        if per_group:
-            network.plugin_config.set_plugin(
-                "weight_only_groupwise_quant_matmul_plugin", model.config.dtype)
-        else:
-            network.plugin_config.set_plugin("weight_only_quant_matmul_plugin",
-                                             model.config.dtype)
-    if use_smooth_quant and model.config.quant_kwargs.get(
-            'sq_use_plugin', False):
-        network.plugin_config.set_smooth_quant_plugins()
-    nccl_plugin = model.config.dtype if model.config.mapping.world_size > 1 else None
-    network.plugin_config.set_nccl_plugin(
-        nccl_plugin, network.plugin_config.use_custom_all_reduce)
-
-    with net_guard(network):
-        # Prepare
-        network.set_named_parameters(model.named_parameters())
-
-        # Forward
-        inputs = model.prepare_inputs(
-            max_batch_size=build_config.max_batch_size,
-            max_input_len=build_config.max_input_len,
-            max_seq_len=build_config.max_input_len +
-            build_config.max_output_len,
-            use_cache=True,
-            max_beam_width=build_config.max_beam_width,
-            max_num_tokens=build_config.max_num_tokens,
-            prompt_embedding_table_size=build_config.
-            max_prompt_embedding_table_size,
-            max_draft_len=build_config.max_draft_len,
-            gather_context_logits=build_config.gather_context_logits,
-            gather_generation_logits=build_config.gather_generation_logits,
-            lora_target_modules=model.config.lora_target_modules if hasattr(
-                model.config, 'lora_target_modules') else [])
-        model(**inputs)
-
-        if build_config.enable_debug_output:
-            for k, v in model.named_network_outputs():
-                network._mark_output(v, k, str_dtype_to_trt(model.config.dtype))
-
-    optimize(network)
-
-    # Network -> Engine
-    engine = builder.build_engine(network, builder_config)
-    engine_config = EngineConfig(model.config, build_config, __version__)
-
-    return Engine(engine_config, engine)
-
-
-def build(build_config: BuildConfig,
-          rank: int = 0,
-          ckpt_dir: str = None,
-          model_config: Union[str, PretrainedConfig] = None,
-          weights=None,
-          model_cls=None,
-          **kwargs) -> Engine:
-    if ckpt_dir is not None:
-        model_config = PretrainedConfig.from_json_file(
-            os.path.join(ckpt_dir, 'config.json'))
-    else:
-        assert model_config is not None
-        if isinstance(model_config, PretrainedConfig):
-            model_config = model_config
-        else:
-            model_config = PretrainedConfig.from_json_file(model_config)
-
-    logits_dtype = kwargs.pop('logits_dtype', None)
+    logits_dtype = kwargs.get('logits_dtype')
     if logits_dtype is not None:
         model_config.logits_dtype = logits_dtype
 
-    model_config.use_prompt_tuning = build_config.max_prompt_embedding_table_size > 0
-
-    weight_only_precision = kwargs.pop('weight_only_precision', None)
-    if model_config.quant_mode == QuantMode(
-            0) and weight_only_precision is not None:
-        if weight_only_precision == 'int4':
-            model_config.quant_mode = QuantMode.use_weight_only(
-                use_int4_weights=True)
-            model_config.quant_kwargs['quant_algo'] = 'W4A16'
-        else:
-            model_config.quant_mode = QuantMode.use_weight_only(
-                use_int4_weights=False)
-            model_config.quant_kwargs['quant_algo'] = 'W8A16'
-
-    assert rank < model_config.mapping.world_size
     architecture = model_config.architecture
+    assert not build_config.plugin_config.streamingllm, \
+        "StreamingLLM is no longer supported because attention sink cannot work with the non-cyclic kv cache kernel & runtime changes."
+    assert not build_config.plugin_config.pp_reduce_scatter or architecture == "MixtralForCausalLM", \
+        "PP reduce scatter is only supported in the mixtral model."
 
-    if model_cls is None:
-        if architecture not in MODEL_MAP:
-            raise RuntimeError(
-                f'Unsupported model architecture: {architecture}')
-        model_cls = MODEL_MAP[architecture]
+    model_config.mapping.gpus_per_node = build_config.auto_parallel_config.gpus_per_node
+    if build_config.auto_parallel_config.enabled:
+        assert rank < build_config.auto_parallel_config.world_size
+        assert model_config.mapping.pp_size == 1 and model_config.mapping.tp_size == 1, \
+            "You must convert to full model with TP=1&&PP=1 to use auto parallel planner"
+        model_config.mapping.auto_parallel = True
+        model_config.mapping.world_size = build_config.auto_parallel_config.world_size
+        model_config.mapping.rank = rank
+    else:
+        assert rank < model_config.mapping.world_size
 
     rank_config = copy.deepcopy(model_config)
     rank_config.set_rank(rank)
 
-    model = model_cls.from_config(rank_config)
-    if ckpt_dir is not None:
-        model_path = os.path.join(ckpt_dir, f'rank{rank}.safetensors')
-        if os.path.isfile(model_path):
-            weights = {}
-            with safetensors.safe_open(model_path, framework='pt',
-                                       device='cpu') as f:
-                for key in f.keys():
-                    weights[key] = f.get_tensor(key)
-        else:
-            logger.warning(
-                f"Cannot find {model_path}. Use dummy model weights.")
-
+    if model_cls is None:
+        assert architecture in MODEL_MAP, \
+            f"Unsupported model architecture: {architecture}"
+        model_cls = MODEL_MAP[architecture]
+    if ckpt_dir is None:
+        model = model_cls(rank_config)
+    else:
+        model = model_cls.from_checkpoint(ckpt_dir, config=rank_config)
     is_checkpoint_pruned = getattr(rank_config, 'is_pruned', False)
-    if weights is not None:
-        preprocess_weights(weights, rank_config)
-        model.load(weights, is_checkpoint_pruned)
 
-    if model.config.quant_kwargs[
-            'quant_algo'] == 'FP8' or model.config.quant_kwargs[
-                'kv_cache_quant_algo'] == 'FP8':
-        build_config.strongly_typed = True
+    if build_config.plugin_config.lora_plugin is not None:
+        lora_config = LoraConfig(lora_dir=kwargs['lora_dir'] or [],
+                                 lora_ckpt_source=kwargs['lora_ckpt_source'],
+                                 max_lora_rank=kwargs['max_lora_rank'])
+        if kwargs['lora_target_modules'] is not None:
+            # command line options is preferred over the modules in the lora dir
+            lora_config.lora_target_modules = kwargs['lora_target_modules']
+        build_config.lora_config = lora_config
 
-    if hasattr(model.config, 'max_medusa_token_len'):
-        build_config.max_draft_len = model.config.max_medusa_token_len
+    if is_checkpoint_pruned or kwargs.pop('strip_plan', False):
+        build_config.use_strip_plan = True
+    build_config.use_refit = kwargs.get('refit', False)
 
-    use_fused_mlp = kwargs.pop('use_fused_mlp', False)
-    model = optimize_model(model, use_fused_mlp=use_fused_mlp)
-
-    return build_model(model, build_config, use_refit=is_checkpoint_pruned)
-
-
-def preprocess_weights(
-        weights: Dict[str, torch.Tensor],
-        model_config: PretrainedConfig) -> Dict[str, torch.Tensor]:
-    quant_algo = model_config.quant_kwargs['quant_algo']
-    kv_cache_quant_algo = model_config.quant_kwargs['kv_cache_quant_algo']
-
-    # INT4_AWQ
-    if quant_algo == 'W4A8_AWQ' or quant_algo == 'W4A16_AWQ':
-        preprocessor = torch.ops.trtllm.preprocess_weights_for_mixed_gemm
-        for name, param in weights.items():
-            if 'weight' in name and param.dtype == torch.int8:
-                weights[name] = preprocessor(param.T.contiguous(),
-                                             torch.quint4x2).view(torch.float16)
-            if 'weights_scaling_factor' in name:
-                weights[name] = param.T.contiguous().to(
-                    str_dtype_to_torch(model_config.dtype))
-            if 'prequant_scaling_factor' in name:
-                weights[name] = param.reshape(1, -1)
-            if model_config.mapping.tp_rank > 0:
-                if 'attention.dense.bias' in name or 'mlp.proj.bias' in name:
-                    weights[name] = torch.zeros_like(param)
-    # FP8
-    elif quant_algo == 'FP8':
-        for name, param in weights.items():
-            if name.endswith('weight') and param.dtype == torch.int8:
-                weights[name] = param.view(torch.float8_e4m3fn)
-        # lm_head is not quantized to FP8
-        assert weights['lm_head.weight'].dtype == str_dtype_to_torch(
-            model_config.dtype)
-        weights.pop('lm_head.weights_scaling_factor', None)
-        weights.pop('lm_head.activation_scaling_factor', None)
-
-    # Weight only 4bit
-    elif quant_algo == 'W4A16':
-        for name in list(weights):
-            if any([
-                    _name in name for _name in [
-                        'qkv.weight', 'dense.weight', 'fc.weight',
-                        'proj.weight', 'gate.weight'
-                    ]
-            ]) and weights[name].dtype != torch.int8:
-                processed_torch_weights, torch_weight_scales = \
-            torch.ops.trtllm.symmetric_quantize_last_axis_of_batched_matrix(
-                weights[name].t().contiguous(), torch.quint4x2)
-                weights[name] = processed_torch_weights
-                weights[name.replace(
-                    '.weight', '.per_channel_scale')] = torch_weight_scales
-
-    # Weight only 8bit
-    elif quant_algo == 'W8A16':
-        for name in list(weights):
-            if any([
-                    _name in name for _name in [
-                        'qkv.weight', 'dense.weight', 'fc.weight',
-                        'proj.weight', 'gate.weight'
-                    ]
-            ]) and weights[name].dtype != torch.int8:
-                processed_torch_weights, torch_weight_scales = \
-            torch.ops.trtllm.symmetric_quantize_last_axis_of_batched_matrix(
-                weights[name].t().contiguous(), torch.int8)
-                weights[name] = processed_torch_weights
-                weights[name.replace(
-                    '.weight', '.per_channel_scale')] = torch_weight_scales
-
-    # FP8 kv_cache_scaling_factor is always 1.0
-    if kv_cache_quant_algo == 'FP8':
-        for name, param in weights.items():
-            if name.endswith('kv_cache_scaling_factor'):
-                weights[name] = torch.tensor([1.0], dtype=torch.float32)
-
-    # If layer_norm bias is None. (For MPT)
-    if model_config.architecture == 'MPTForCausalLM':
-        update_dict = {}
-        for name, param in weights.items():
-            if 'input_layernorm.weight' in name and name.replace(
-                    'weight', 'bias') not in weights:
-                update_dict[name.replace('weight',
-                                         'bias')] = torch.zeros_like(param)
-            if 'post_layernorm.weight' in name and name.replace(
-                    'weight', 'bias') not in weights:
-                update_dict[name.replace('weight',
-                                         'bias')] = torch.zeros_like(param)
-            if 'ln_f.weight' in name and name.replace('weight',
-                                                      'bias') not in weights:
-                update_dict[name.replace('weight',
-                                         'bias')] = torch.zeros_like(param)
-        weights.update(update_dict)
-
-    # For shared embedding.
-    if model_config.mapping.is_last_pp_rank(
-    ) and 'lm_head.weight' not in weights:
-        weights["lm_head.weight"] = weights[
-            "transformer.vocab_embedding.weight"].clone()
-
-    # Parallel block rowlinear should not have duplicate bias.
-    if model_config.architecture == 'GPTJForCausalLM':
-        if model_config.mapping.tp_rank > 0:
-            for name, param in weights.items():
-                if 'attention.dense.bias' in name or 'mlp.proj.bias' in name:
-                    weights[name] = torch.zeros_like(param)
+    return build(model, build_config)
 
 
 def build_and_save(rank, gpu_id, ckpt_dir, build_config, output_dir, log_level,
                    model_config, model_cls, **kwargs):
     torch.cuda.set_device(gpu_id)
     logger.set_level(log_level)
-    engine = build(build_config,
-                   rank,
-                   ckpt_dir,
-                   model_config,
-                   model_cls=model_cls,
-                   **kwargs)
+    engine = build_model(build_config,
+                         rank,
+                         ckpt_dir,
+                         model_config,
+                         model_cls=model_cls,
+                         **kwargs)
     assert engine is not None
     engine.save(output_dir)
     return True
 
 
-def parallel_build(ckpt_dir_or_model_config: str,
+def parallel_build(model_config: PretrainedConfig,
+                   ckpt_dir: Optional[str],
                    build_config: BuildConfig,
                    output_dir: str,
                    workers: int = 1,
                    log_level: str = 'info',
                    model_cls=None,
                    **kwargs):
-    ckpt_dir = ckpt_dir_or_model_config
-    if ckpt_dir_or_model_config.lower().endswith('.json'):
-        model_config = PretrainedConfig.from_json_file(ckpt_dir_or_model_config)
-        ckpt_dir = None
-    else:
-        model_config = PretrainedConfig.from_json_file(
-            os.path.join(ckpt_dir_or_model_config, 'config.json'))
 
-    if workers == 1:
-        for rank in range(model_config.mapping.world_size):
+    if build_config.auto_parallel_config.enabled:
+        if model_config.mapping.world_size > 1:
+            raise RuntimeError(
+                "manually TP and PP are not supported in auto parallel mode.")
+        if build_config.auto_parallel_config.debug_mode:
+            world_size = 1
+        else:
+            world_size = build_config.auto_parallel_config.world_size
+    else:
+        world_size = model_config.mapping.world_size
+
+    use_mpi = mpi_world_size() > 1
+
+    if not use_mpi and workers == 1:
+        for rank in range(world_size):
             passed = build_and_save(rank, rank % workers, ckpt_dir,
                                     build_config, output_dir, log_level,
                                     model_config, model_cls, **kwargs)
             assert passed, "Engine building failed, please check error log."
-    else:
+    elif not use_mpi:
         with ProcessPoolExecutor(mp_context=get_context('spawn'),
                                  max_workers=workers) as p:
             futures = [
                 p.submit(build_and_save, rank, rank % workers, ckpt_dir,
                          build_config, output_dir, log_level, model_config,
-                         model_cls, **kwargs)
-                for rank in range(model_config.mapping.world_size)
+                         model_cls, **kwargs) for rank in range(world_size)
             ]
             exceptions = []
             for future in as_completed(futures):
@@ -455,15 +454,49 @@ def parallel_build(ckpt_dir_or_model_config: str,
                     exceptions.append(e)
             assert len(exceptions
                        ) == 0, "Engine building failed, please check error log."
+    else:
+        mpi_local_rank = local_mpi_rank()
+        node_gpu_count = local_mpi_size()
+        exceptions = []
+        for engine_rank in range(world_size):
+            if engine_rank % mpi_world_size() != mpi_rank():
+                continue
+            try:
+                build_and_save(engine_rank, mpi_local_rank % node_gpu_count,
+                               ckpt_dir, build_config, output_dir, log_level,
+                               model_config, model_cls, **kwargs)
+            except Exception as e:
+                traceback.print_exc()
+                exceptions.append(e)
+        mpi_barrier()
+        if len(exceptions) != 0:
+            print("Engine building failed, please check error log.", flush=True)
+            mpi_comm().Abort()
 
 
 def main():
-    args = parse_arguments()
+    parser = parse_arguments()
+    args = parser.parse_args()
+
+    if hasattr(args, 'gather_generation_logits'):
+        logger.warning(
+            'Option --gather_generation_logits is deprecated, a build flag is not required anymore. Use --output_generation_logits at runtime instead.'
+        )
+
+    if args.gather_all_token_logits:
+        args.gather_context_logits = True
+        args.gather_generation_logits = True
+    if args.gather_context_logits and args.max_draft_len > 0:
+        raise RuntimeError(
+            "Gather context logits is not support with draft len > 0. "
+            "If want to get the accepted tokens' logits from target model, please just enable gather_generation_logits"
+        )
+
     logger.set_level(args.log_level)
     tik = time.time()
 
     if not os.path.exists(args.output_dir):
-        os.makedirs(args.output_dir)
+        os.makedirs(args.output_dir, exist_ok=True)
 
     model_cls = None
     if args.model_cls_file is not None:
@@ -474,45 +507,141 @@ def main():
 
     workers = min(torch.cuda.device_count(), args.workers)
 
+    if hasattr(args, 'paged_kv_cache'):
+        logger.warning(
+            'Option --paged_kv_cache is deprecated, use --kv_cache_type=paged/disabled instead.'
+        )
+
     plugin_config = PluginConfig.from_arguments(args)
+    plugin_config.validate()
+    if args.fast_build:
+        plugin_config.manage_weights = True
+
+    kwargs = {
+        'logits_dtype': args.logits_dtype,
+        'use_fused_mlp': args.use_fused_mlp,
+        'lora_dir': args.lora_dir,
+        'lora_ckpt_source': args.lora_ckpt_source,
+        'max_lora_rank': args.max_lora_rank,
+        'lora_target_modules': args.lora_target_modules,
+        'strip_plan': args.strip_plan,
+        'refit': False,
+    }
+    speculative_decoding_mode = SpeculativeDecodingMode.from_arguments(args)
+
+    ckpt_dir_or_model_config = args.checkpoint_dir if args.checkpoint_dir is not None else args.model_config
+    if ckpt_dir_or_model_config.lower().endswith('.json'):
+        config_path = ckpt_dir_or_model_config
+        ckpt_dir = None
+    else:
+        config_path = os.path.join(ckpt_dir_or_model_config, 'config.json')
+        ckpt_dir = ckpt_dir_or_model_config
+    model_config = PretrainedConfig.from_json_file(config_path)
+
+    # avoid ValueError if not supported quantization is chosen with use_fused_mlp
+    quant_algo = model_config.quantization.quant_algo
+    if quant_algo and quant_algo not in (QuantAlgo.FP8,
+                                         QuantAlgo.MIXED_PRECISION):
+        kwargs['use_fused_mlp'] = False
+
     if args.build_config is None:
-        args.max_num_tokens = check_max_num_tokens(
-            max_num_tokens=args.max_num_tokens,
-            max_batch_size=args.max_batch_size,
-            max_input_len=args.max_input_len,
-            remove_input_padding=(args.remove_input_padding == "enable"),
-            enable_context_fmha=(args.context_fmha == "enable"),
-            tokens_per_block=args.tokens_per_block)
+        if args.multiple_profiles == "enable" and args.opt_num_tokens is not None:
+            raise RuntimeError(
+                "multiple_profiles is enabled, while opt_num_tokens is set. "
+                "They are not supposed to be working in the same time for now.")
+        if args.cluster_key is not None:
+            cluster_config = dict(cluster_key=args.cluster_key)
+        else:
+            cluster_config = infer_cluster_config()
+
+        # This should only be used for debugging.
+        # The env var BUILDER_FORCE_NUM_PROFILES should override the number of
+        # optimization profiles during TRT build.
+        # BUILDER_FORCE_NUM_PROFILES must be less than or equal to the number of
+        # optimization profiles set by model's prepare_inputs().
+        force_num_profiles_from_env = os.environ.get(
+            "BUILDER_FORCE_NUM_PROFILES", None)
+        if force_num_profiles_from_env is not None:
+            logger.warning(
+                f"Overriding # of builder profiles <= {force_num_profiles_from_env}."
+            )
+
         build_config = BuildConfig.from_dict(
             {
-                'max_input_len': args.max_input_len,
-                'max_output_len': args.max_output_len,
-                'max_batch_size': args.max_batch_size,
-                'max_beam_width': args.max_beam_width,
-                'max_num_tokens': args.max_num_tokens,
+                'max_input_len':
+                args.max_input_len,
+                'max_seq_len':
+                args.max_seq_len,
+                'max_batch_size':
+                args.max_batch_size,
+                'max_beam_width':
+                args.max_beam_width,
+                'max_num_tokens':
+                args.max_num_tokens,
+                'opt_num_tokens':
+                args.opt_num_tokens,
                 'max_prompt_embedding_table_size':
                 args.max_prompt_embedding_table_size,
-                'gather_context_logits': args.gather_context_logits,
-                'gather_generation_logits': args.gather_generation_logits,
-                'strongly_typed': args.strongly_typed,
-                'builder_opt': args.builder_opt,
-                'profiling_verbosity': args.profiling_verbosity,
-                'enable_debug_output': args.enable_debug_output,
-                'max_draft_len': args.max_draft_len,
+                'gather_context_logits':
+                args.gather_context_logits,
+                'gather_generation_logits':
+                args.gather_generation_logits,
+                'strongly_typed':
+                True,
+                'force_num_profiles':
+                force_num_profiles_from_env,
+                'weight_sparsity':
+                args.weight_sparsity,
+                'profiling_verbosity':
+                args.profiling_verbosity,
+                'enable_debug_output':
+                args.enable_debug_output,
+                'max_draft_len':
+                args.max_draft_len,
+                'speculative_decoding_mode':
+                speculative_decoding_mode,
+                'input_timing_cache':
+                args.input_timing_cache,
+                'output_timing_cache':
+                args.output_timing_cache,
+                'auto_parallel_config': {
+                    'world_size':
+                    args.auto_parallel,
+                    'gpus_per_node':
+                    args.gpus_per_node,
+                    'sharded_io_allowlist': [
+                        'past_key_value_\\d+',
+                        'present_key_value_\\d*',
+                    ],
+                    'same_buffer_io': {
+                        'past_key_value_(\\d+)': 'present_key_value_\\1',
+                    },
+                    **cluster_config,
+                },
+                'dry_run':
+                args.dry_run,
+                'visualize_network':
+                args.visualize_network,
+                'max_encoder_input_len':
+                args.max_encoder_input_len,
+                'weight_streaming':
+                args.weight_streaming,
+                'monitor_memory':
+                args.monitor_memory,
+                'use_mrope':
+                (True if model_config.qwen_type == "qwen2_vl" else False)
+                if hasattr(model_config, "qwen_type") else False
             },
             plugin_config=plugin_config)
+
+        if hasattr(args, 'kv_cache_type'):
+            build_config.update_from_dict({'kv_cache_type': args.kv_cache_type})
     else:
         build_config = BuildConfig.from_json_file(args.build_config,
                                                   plugin_config=plugin_config)
 
-    source = args.checkpoint_dir if args.checkpoint_dir is not None else args.model_config
-    kwargs = {
-        'logits_dtype': args.logits_dtype,
-        'use_fused_mlp': args.use_fused_mlp,
-        'weight_only_precision': args.weight_only_precision,
-    }
-    parallel_build(source, build_config, args.output_dir, workers,
-                   args.log_level, model_cls, **kwargs)
+    parallel_build(model_config, ckpt_dir, build_config, args.output_dir,
+                   workers, args.log_level, model_cls, **kwargs)
 
     tok = time.time()
     t = time.strftime('%H:%M:%S', time.gmtime(tok - tik))

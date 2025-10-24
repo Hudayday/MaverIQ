@@ -15,97 +15,161 @@
 # limitations under the License.
 
 import argparse
+import os
 import platform
 import shutil
 import sys
 import typing
 from pathlib import Path
+from typing import Optional
 
 from build_engines_utils import run_command, wincopy
 
-resources_dir = Path(
-    __file__).parent.parent.parent.parent.parent / "examples/chatglm"
-sys.path.insert(0, str(resources_dir))
+import tensorrt_llm.bindings as _tb
+from tensorrt_llm.bindings.internal.testing import ModelSpec
 
-engine_target_path = Path(__file__).parent.parent / "models/rt_engine"
+resources_dir = Path(__file__).parent.resolve().parent
+model_dir = resources_dir / "models"
+chatglm_example_dir = Path("examples/chatglm")
+bCopyModel = True  # "False" to remove redundant copy of model from model_cache
 
 
 def convert_ckpt(model_dir: str, output_dir: str, world_size: int):
+    if os.path.exists(output_dir):
+        print('Skip ckpt convert - output already exists')
+        return
+
     convert_cmd = [
         sys.executable,
-        str(resources_dir / "convert_checkpoint.py"), "--dtype=float16",
+        str(chatglm_example_dir / "convert_checkpoint.py"), "--dtype=float16",
         f"--model_dir={model_dir}", f"--output_dir={output_dir}",
         f"--tp_size={world_size}"
     ]
-    print("Running: " + " ".join(convert_cmd))
     run_command(convert_cmd)
 
 
-def build_engine(ckpt_dir: str, engine_dir: str):
+def build_engine(ckpt_dir: str,
+                 engine_dir: str,
+                 is_ifb: bool = False,
+                 is_chatglm_6b_or_glm_10b: bool = False):
+    if os.path.exists(engine_dir):
+        print('Skip engine build - output already exists')
+        return
+
     build_cmd = [
-        "trtllm-build", f"--checkpoint_dir={ckpt_dir}",
-        f"--output_dir={engine_dir}", "--log_level=error", "--max_batch_size=2",
-        "--max_beam_width=4", "--max_input_len=512", "--max_output_len=512",
-        "--gpt_attention_plugin=float16", "--gemm_plugin=float16",
-        "--builder_opt=0", "--remove_input_padding=disable",
-        "--paged_kv_cache=disable"
+        "trtllm-build",
+        f"--checkpoint_dir={ckpt_dir}",
+        f"--output_dir={engine_dir}",
+        "--log_level=error",
+        "--max_batch_size=8",
+        "--max_beam_width=2",
+        "--max_input_len=256",
+        "--max_seq_len=384",
+        "--gpt_attention_plugin=float16",
+        "--gemm_plugin=float16",
     ]
-    print("Running: " + " ".join(build_cmd))
+    if is_ifb:
+        build_cmd.extend([
+            "--remove_input_padding=enable",
+            "--paged_kv_cache=enable",
+            "--context_fmha=enable",
+            "--use_paged_context_fmha=enable",
+        ])
+    else:
+        build_cmd.extend([
+            "--remove_input_padding=disable",
+            "--paged_kv_cache=disable",
+        ])
+
+    if is_chatglm_6b_or_glm_10b:
+        print("Disable Context FMHA for ChatGLM-6B and GLM-10B")
+        build_cmd.extend(["--context_fmha=disable"])
+
     run_command(build_cmd)
 
 
 def build_engines(model_cache: typing.Optional[str] = None,
-                  world_size: int = 1):
-    Path(engine_target_path).mkdir(parents=True, exist_ok=True)
+                  world_size: int = 1,
+                  clean: Optional[bool] = False):
 
-    run_command(
-        ["pip", "install", "-r",
-         str(resources_dir) + "/requirements.txt"],
-        cwd=resources_dir)
-
-    for model_name in ["chatglm_6b", "chatglm2_6b", "chatglm3_6b"]:
-        # Get original model
-        model_cache_dir = Path(model_cache) / model_name.replace("_", "-")
-        if model_cache_dir.is_dir():
-            print("Copy model from model_cache")
-            if platform.system() == "Windows":
-                wincopy(source=str(model_cache_dir),
-                        dest=model_name,
-                        isdir=True,
-                        cwd=resources_dir)
+    for model_name in [
+            "chatglm-6b", "chatglm2-6b", "chatglm3-6b", "glm-10b", "glm-4-9b",
+            "chatglm3-6b-32k"
+    ]:
+        is_chatglm_6b_or_glm_10b = model_name in ["chatglm-6b", "glm-10b"]
+        if model_cache and (Path(model_cache) / model_name).is_dir():
+            model_cache_dir = Path(model_cache) / model_name
+            if bCopyModel or model_name == "chatglm-6b":
+                print("Copy model from model_cache")
+                hf_dir = model_dir / model_name
+                if platform.system() == "Windows":
+                    wincopy(source=str(model_cache_dir),
+                            dest=model_name,
+                            isdir=True,
+                            cwd=model_dir)
+                else:
+                    run_command(["rsync", "-rlptD",
+                                 str(model_cache_dir), "."],
+                                cwd=model_dir)
             else:
-                run_command(
-                    ["rsync", "-av", str(model_cache_dir), "."],
-                    cwd=resources_dir)
-            shutil.move(resources_dir / model_name.replace("_", "-"),
-                        resources_dir / model_name)
+                print("Use model from model_cache directly except ChatGLM-6B")
+                hf_dir = Path(model_cache)
+
         else:
-            print("Clone model from HF")
-            run_command(
-                [
-                    "git", "clone",
-                    f"https://huggingface.co/THUDM/{model_name.replace('_', '-')}",
-                    model_name
-                ],
-                cwd=resources_dir,
-            )
+            hf_dir = model_dir / model_name
+            if not hf_dir.is_dir():
+                print("Clone model from HF")
+                run_command(
+                    [
+                        "git", "clone",
+                        f"https://huggingface.co/THUDM/{model_name}", model_name
+                    ],
+                    cwd=model_dir,
+                )
 
         # Build engines
         print(f"Building {model_name}")
-        weight_dir = Path(resources_dir) / model_name
-        ckpt_dir = Path(resources_dir) / "trt_ckpt" / model_name
-        trt_dir = Path(resources_dir) / "trt_engines" / model_name
+        ckpt_dir = Path(model_dir) / "c-model" / model_name
+        if clean:
+            print('clean up ckpt folder ', ckpt_dir)
+            if ckpt_dir.is_dir():
+                shutil.rmtree(ckpt_dir, ignore_errors=True)
 
-        # fix remained error in chatglm_6b, hope to remove this in the future
-        if model_name == "chatglm_6b":
+        # Fix HF error for ChatGLM-6B / GLM-4-9B / ChatGLM2-6B / ChatGLM3-6B-32K, hope to remove this in the future
+        if model_name in [
+                "chatglm-6b", "glm-4-9b", "chatglm2-6b", "chatglm3-6b-32k"
+        ]:
             shutil.copy(
-                Path(resources_dir) / "tokenization_chatglm.py",
-                weight_dir,
+                chatglm_example_dir / f"{model_name}/tokenization_chatglm.py",
+                hf_dir,
             )
 
-        convert_ckpt(weight_dir, ckpt_dir, world_size)
-        build_engine(ckpt_dir, trt_dir)
-        shutil.move(trt_dir, engine_target_path)
+        convert_ckpt(hf_dir, ckpt_dir, world_size)
+
+        model_spec_obj = ModelSpec('input_tokens.npy', _tb.DataType.HALF)
+        model_spec_obj.set_kv_cache_type(_tb.KVCacheType.CONTINUOUS)
+        model_spec_obj.use_gpt_plugin()
+        engine_dir = Path(
+            model_dir
+        ) / "rt_engine" / model_name / model_spec_obj.get_model_path(
+        ) / "tp1-pp1-cp1-gpu"
+        if clean:
+            print('clean up engine folder ', engine_dir)
+            if engine_dir.is_dir():
+                shutil.rmtree(engine_dir, ignore_errors=True)
+        build_engine(ckpt_dir, engine_dir, False, is_chatglm_6b_or_glm_10b)
+
+        model_spec_obj.use_packed_input()
+        model_spec_obj.set_kv_cache_type(_tb.KVCacheType.PAGED)
+        engine_dir = Path(
+            model_dir
+        ) / "rt_engine" / model_name / model_spec_obj.get_model_path(
+        ) / "tp1-pp1-cp1-gpu"
+        if clean:
+            print('clean up engine folder ', engine_dir)
+            if engine_dir.is_dir():
+                shutil.rmtree(engine_dir, ignore_errors=True)
+        build_engine(ckpt_dir, engine_dir, True, is_chatglm_6b_or_glm_10b)
 
     print("Done")
 
@@ -120,5 +184,10 @@ if __name__ == "__main__":
                         type=int,
                         default=1,
                         help='world size, only support tensor parallelism now')
+
+    parser.add_argument('--clean',
+                        action='store_true',
+                        default=False,
+                        help='Clean target folders before building engines')
 
     build_engines(**vars(parser.parse_args()))

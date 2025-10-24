@@ -14,136 +14,178 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import argparse
 from pathlib import Path
 
+# isort: off
 import run
+# isort: on
+
+import os
+import shutil
+
+import tensorrt_llm.bindings as _tb
+from tensorrt_llm.bindings.internal.testing import ModelSpec, QuantMethod
+
+
+def get_model_data_dir():
+    resources_dir = Path(__file__).parent.resolve().parent
+    data_dir = resources_dir / 'data'
+    return data_dir / 'gpt2'
 
 
 def generate_output(engine: str,
                     num_beams: int,
                     input_name: str,
-                    output_name: str,
+                    model_spec_obj: ModelSpec,
                     max_output_len: int = 8,
                     output_logits: bool = False,
                     output_cum_log_probs: bool = False,
                     output_log_probs: bool = False):
     tp_size = 1
     pp_size = 1
+    cp_size = 1
     model = 'gpt2'
     resources_dir = Path(__file__).parent.resolve().parent
     models_dir = resources_dir / 'models'
-    tp_pp_dir = 'tp' + str(tp_size) + '-pp' + str(pp_size) + '-gpu/'
-    engine_dir = models_dir / 'rt_engine' / model / engine / tp_pp_dir
+    tp_pp_cp_dir = 'tp' + str(tp_size) + '-pp' + str(pp_size) + '-cp' + str(
+        cp_size) + '-gpu/'
+    engine_dir = models_dir / 'rt_engine' / model / engine / tp_pp_cp_dir
 
     data_dir = resources_dir / 'data'
-    input_file = data_dir / (input_name + '.npy')
-    model_data_dir = data_dir / model
+    input_file = data_dir / input_name
+    model_data_dir = get_model_data_dir()
     if num_beams <= 1:
         output_dir = model_data_dir / 'sampling'
     else:
         output_dir = model_data_dir / ('beam_search_' + str(num_beams))
 
-    output_name += '_tp' + str(tp_size) + '_pp' + str(pp_size)
+    model_spec_obj.use_tensor_parallelism(tp_size).use_pipeline_parallelism(
+        pp_size).use_context_parallelism(cp_size)
 
-    output_logits_npy = None
-    if output_logits:
-        output_logits_npy = str(output_dir / (output_name + '_logits' + '.npy'))
+    base_output_name = os.path.splitext(model_spec_obj.get_results_file())[0]
 
     args_list = [
-        '--engine_dir',
-        str(engine_dir), '--input_file',
-        str(input_file), '--tokenizer_dir',
-        str(models_dir / model), '--output_npy',
-        str(output_dir / (output_name + '.npy')), '--output_csv',
-        str(output_dir / (output_name + '.csv')), '--max_output_len',
-        str(max_output_len), '--num_beams',
-        str(num_beams), '--output_logits_npy',
-        str(output_logits_npy), '--use_py_session'
+        f'--engine_dir={engine_dir}',
+        f'--input_file={input_file}',
+        f'--tokenizer_dir={models_dir / model}',
+        f'--output_npy={output_dir / (base_output_name + ".npy")}',
+        f'--output_csv={output_dir / (base_output_name + ".csv")}',
+        f'--max_output_len={max_output_len}',
+        f'--num_beams={num_beams}',
+        '--use_py_session',
     ]
 
-    output_cum_log_probs_npy = None
-    if output_cum_log_probs:
-        output_cum_log_probs_npy = str(
-            output_dir / (output_name + '_cum_log_probs' + '.npy'))
-        args_list.extend(
-            ['--output_cum_log_probs_npy',
-             str(output_cum_log_probs_npy)])
+    if output_logits:
+        args_list.extend([
+            f'--output_logits_npy={output_dir / (base_output_name + "_logits.npy")}',
+            '--output_generation_logits',
+        ])
 
-    output_log_probs_npy = None
+    # Generate context_fmha_fp32_acc enabled results for GptExecutorTest.GenerationLogitsEarlyStop
+    if model_spec_obj.get_enable_context_fmha_fp32_acc():
+        args_list.extend(["--enable_context_fmha_fp32_acc"])
+
+    if output_cum_log_probs:
+        args_list.extend([
+            f'--output_cum_log_probs_npy={output_dir / model_spec_obj.get_cum_log_probs_file()}'
+        ])
+
     if output_log_probs:
-        output_log_probs_npy = str(output_dir /
-                                   (output_name + '_log_probs' + '.npy'))
-        args_list.extend(['--output_log_probs_npy', str(output_log_probs_npy)])
+        args_list.extend([
+            f'--output_log_probs_npy={output_dir / model_spec_obj.get_log_probs_file()}'
+        ])
 
     args = run.parse_arguments(args_list)
-
     run.main(args)
 
 
 def generate_outputs(num_beams):
-    print('Generating GPT2 FP32 outputs')
-    if num_beams == 1:
-        generate_output(engine='fp32-default',
-                        num_beams=num_beams,
-                        input_name='input_tokens',
-                        output_name='output_tokens_fp32')
-    generate_output(engine='fp32-plugin',
-                    num_beams=num_beams,
-                    input_name='input_tokens',
-                    output_name='output_tokens_fp32_plugin')
+    input_name = 'input_tokens.npy'
+    input_name_long = 'input_tokens_long.npy'
 
     print('Generating GPT2 FP16 outputs')
-    if num_beams == 1:
-        generate_output(engine='fp16-default',
-                        num_beams=num_beams,
-                        input_name='input_tokens',
-                        output_name='output_tokens_fp16')
-    generate_output(engine='fp16-plugin',
+    model_spec_obj = ModelSpec(input_name, _tb.DataType.HALF)
+    model_spec_obj.use_gpt_plugin()
+    model_spec_obj.use_packed_input()
+    model_spec_obj.set_kv_cache_type(_tb.KVCacheType.PAGED)
+    model_spec_obj.gather_logits()
+    generate_output(engine=model_spec_obj.get_model_path(),
                     num_beams=num_beams,
-                    input_name='input_tokens',
-                    output_name='output_tokens_fp16_plugin')
-    generate_output(engine='fp16-plugin-packed',
+                    input_name=input_name,
+                    model_spec_obj=model_spec_obj,
+                    output_logits=True,
+                    output_log_probs=True,
+                    output_cum_log_probs=True)
+    # GptExecutorTest.GenerationLogitsEarlyStop and several tests require to use context_fmha_fp32_acc flag in runtime
+    model_spec_obj.enable_context_fmha_fp32_acc()
+    generate_output(engine=model_spec_obj.get_model_path(),
                     num_beams=num_beams,
-                    input_name='input_tokens',
-                    output_name='output_tokens_fp16_plugin_packed')
-    generate_output(engine='fp16-plugin-packed-paged-gather',
+                    input_name=input_name,
+                    model_spec_obj=model_spec_obj,
+                    output_logits=True,
+                    output_log_probs=True,
+                    output_cum_log_probs=True)
+
+    model_spec_obj = ModelSpec(input_name, _tb.DataType.HALF)
+    model_spec_obj.use_gpt_plugin()
+    model_spec_obj.set_kv_cache_type(_tb.KVCacheType.PAGED)
+    model_spec_obj.use_packed_input()
+    generate_output(engine=model_spec_obj.get_model_path(),
                     num_beams=num_beams,
-                    input_name='input_tokens',
-                    output_name='output_tokens_fp16_plugin_packed_paged_gather',
-                    output_logits=True)
-    generate_output(
-        engine='fp16-plugin-packed-paged-context-fmha-for-gen',
-        num_beams=num_beams,
-        input_name='input_tokens',
-        output_name=
-        'output_tokens_fp16_plugin_packed_paged_context_fmha_for_gen',
-        output_logits=False)
-    generate_output(engine='fp16-plugin-packed-paged',
-                    num_beams=num_beams,
-                    input_name='input_tokens',
-                    output_name='output_tokens_fp16_plugin_packed_paged',
+                    input_name=input_name,
+                    model_spec_obj=model_spec_obj,
                     output_logits=False,
-                    output_log_probs=(num_beams == 1),
-                    output_cum_log_probs=(num_beams == 1))
-    generate_output(engine='fp16-plugin-packed-paged',
+                    output_log_probs=True,
+                    output_cum_log_probs=True)
+    model_spec_obj.enable_context_fmha_fp32_acc()
+    generate_output(engine=model_spec_obj.get_model_path(),
                     num_beams=num_beams,
-                    input_name='input_tokens',
-                    output_name='output_tokens_long_fp16_plugin_packed_paged',
+                    input_name=input_name,
+                    model_spec_obj=model_spec_obj,
+                    output_logits=False,
+                    output_log_probs=True,
+                    output_cum_log_probs=True)
+    model_spec_obj.set_max_output_length(128)
+    generate_output(engine=model_spec_obj.get_model_path(),
+                    num_beams=num_beams,
+                    input_name=input_name,
+                    model_spec_obj=model_spec_obj,
                     output_logits=False,
                     max_output_len=128)
-    generate_output(
-        engine='fp16-plugin-packed-paged',
-        num_beams=num_beams,
-        input_name='input_tokens_long',
-        output_name='output_tokens_long_input_fp16_plugin_packed_paged',
-        output_logits=False)
-    generate_output(engine='fp16-plugin-packed-paged-sq',
+
+    model_spec_obj = ModelSpec(input_name_long, _tb.DataType.HALF)
+    model_spec_obj.use_gpt_plugin()
+    model_spec_obj.use_packed_input()
+    model_spec_obj.set_kv_cache_type(_tb.KVCacheType.PAGED)
+    generate_output(engine=model_spec_obj.get_model_path(),
                     num_beams=num_beams,
-                    input_name='input_tokens',
-                    output_name='output_tokens_fp16_plugin_packed_paged_sq',
+                    input_name=input_name_long,
+                    model_spec_obj=model_spec_obj,
+                    output_logits=False)
+
+    model_spec_obj = ModelSpec(input_name, _tb.DataType.HALF)
+    model_spec_obj.use_gpt_plugin()
+    model_spec_obj.use_packed_input()
+    model_spec_obj.set_kv_cache_type(_tb.KVCacheType.PAGED)
+    model_spec_obj.set_quant_method(QuantMethod.SMOOTH_QUANT)
+    generate_output(engine=model_spec_obj.get_model_path(),
+                    num_beams=num_beams,
+                    input_name=input_name,
+                    model_spec_obj=model_spec_obj,
                     output_logits=False)
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--clean',
+                        action='store_true',
+                        default=False,
+                        help='Clean target folders before building engines')
+    args = parser.parse_args()
+    if args.clean:
+        model_data_dir = get_model_data_dir()
+        print(f'Cleaning target folder {model_data_dir}')
+        shutil.rmtree(model_data_dir, ignore_errors=True)
     generate_outputs(num_beams=1)
     generate_outputs(num_beams=2)

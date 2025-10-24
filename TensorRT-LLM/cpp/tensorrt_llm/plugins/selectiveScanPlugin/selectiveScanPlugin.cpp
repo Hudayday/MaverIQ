@@ -24,38 +24,53 @@ using namespace tensorrt_llm::common;
 using tensorrt_llm::plugins::SelectiveScanPluginCreator;
 using tensorrt_llm::plugins::SelectiveScanPlugin;
 
-static const char* SELECTIVE_SCAN_PLUGIN_VERSION{"1"};
-static const char* SELECTIVE_SCAN_PLUGIN_NAME{"SelectiveScan"};
+static char const* SELECTIVE_SCAN_PLUGIN_VERSION{"1"};
+static char const* SELECTIVE_SCAN_PLUGIN_NAME{"SelectiveScan"};
 PluginFieldCollection SelectiveScanPluginCreator::mFC{};
 std::vector<nvinfer1::PluginField> SelectiveScanPluginCreator::mPluginAttributes;
 
-SelectiveScanPlugin::SelectiveScanPlugin(
-    int dim, int dstate, bool isVariableB, bool isVariableC, bool deltaSoftplus, nvinfer1::DataType type)
+SelectiveScanPlugin::SelectiveScanPlugin(int dim, int dstate, int dtRank, int nHeads, int nGroups, int chunkSize,
+    bool deltaSoftplus, nvinfer1::DataType type, bool removePadding, bool pagedState, bool zEnabled, bool isMamba2)
     : mDim(dim)
     , mDState(dstate)
-    , mIsVariableB(isVariableB)
-    , mIsVariableC(isVariableC)
+    , mDtRank(dtRank)
+    , mNHeads(nHeads)
+    , mNGroups(nGroups)
+    , mChunkSize(chunkSize)
     , mDeltaSoftplus(deltaSoftplus)
     , mType(type)
+    , mRemovePadding(removePadding)
+    , mPagedState(pagedState)
+    , mZEnabled(zEnabled)
+    , mIsMamba2(isMamba2)
+    , mDriver(tensorrt_llm::common::CUDADriverWrapper::getInstance())
 {
-    TLLM_CHECK_WITH_INFO((getSMVersion() >= 80) || (mType != DataType::kBF16),
-        "Unsupported data type, pre SM 80 GPUs do not support bfloat16");
+    TLLM_CHECK_WITH_INFO(
+        (mChunkSize == 256 || mChunkSize == 128) || (!mIsMamba2), "Only support CHUNK_SIZE 256 or 128");
     TLLM_CHECK_WITH_INFO((mType == DataType::kBF16) || (mType == DataType::kFLOAT) || (mType == DataType::kHALF),
         "Only support float, half, and bfloat16.");
 }
 
 // Parameterized constructor
-SelectiveScanPlugin::SelectiveScanPlugin(const void* data, size_t length)
+SelectiveScanPlugin::SelectiveScanPlugin(void const* data, size_t length)
+    : mDriver(tensorrt_llm::common::CUDADriverWrapper::getInstance())
 {
-    const char *d = reinterpret_cast<const char*>(data), *a = d;
+    char const *d = reinterpret_cast<char const*>(data), *a = d;
     read(d, mDim);
     read(d, mDState);
-    read(d, mIsVariableB);
-    read(d, mIsVariableC);
+    read(d, mDtRank);
+    read(d, mNHeads);
+    read(d, mNGroups);
+    read(d, mChunkSize);
     read(d, mDeltaSoftplus);
     read(d, mType);
+    read(d, mRemovePadding);
+    read(d, mPagedState);
+    read(d, mZEnabled);
+    read(d, mIsMamba2);
     TLLM_CHECK(d == a + length);
-    TLLM_CHECK_WITH_INFO((getSMVersion() >= 80) || (mType != DataType::kBF16), "Unsupported data type");
+    TLLM_CHECK_WITH_INFO(
+        (mChunkSize == 256 || mChunkSize == 128) || (!mIsMamba2), "Only support CHUNK_SIZE 256 or 128");
     TLLM_CHECK_WITH_INFO((mType == DataType::kBF16) || (mType == DataType::kFLOAT) || (mType == DataType::kHALF),
         "Only support float, half, and bfloat16.");
 }
@@ -63,34 +78,49 @@ SelectiveScanPlugin::SelectiveScanPlugin(const void* data, size_t length)
 // IPluginV2DynamicExt Methods
 nvinfer1::IPluginV2DynamicExt* SelectiveScanPlugin::clone() const noexcept
 {
-    auto* plugin = new SelectiveScanPlugin(mDim, mDState, mIsVariableB, mIsVariableC, mDeltaSoftplus, mType);
+    auto* plugin = new SelectiveScanPlugin(mDim, mDState, mDtRank, mNHeads, mNGroups, mChunkSize, mDeltaSoftplus, mType,
+        mRemovePadding, mPagedState, mZEnabled, mIsMamba2);
     plugin->setPluginNamespace(mNamespace.c_str());
     return plugin;
 }
 
 // Outputs
-//     output_tensor: [batch_size, dim, seq_len]
-//     state: [batch_size, dim, dstate]
+//     output_tensor: [batch_size, seq_len, dim] or [num_tokens, dim] for remove_input_padding
+//     state: [batch_size, dstate, dim]
 nvinfer1::DimsExprs SelectiveScanPlugin::getOutputDimensions(
-    int outputIndex, const nvinfer1::DimsExprs* inputs, int nbInputs, nvinfer1::IExprBuilder& exprBuilder) noexcept
+    int outputIndex, nvinfer1::DimsExprs const* inputs, int nbInputs, nvinfer1::IExprBuilder& exprBuilder) noexcept
 {
     if (outputIndex == 0)
     {
-        return inputs[getInputTensorIdx()];
+        if (mIsMamba2)
+        {
+            auto ret = inputs[getInputTensorIdx()];
+            ret.d[mRemovePadding ? 1 : 2] = exprBuilder.constant(mDim);
+            return ret;
+        }
+        else
+        {
+            return inputs[getInputTensorIdx()];
+        }
     }
     return inputs[getStateIdx()];
 }
 
 bool SelectiveScanPlugin::supportsFormatCombination(
-    int pos, const nvinfer1::PluginTensorDesc* inOut, int nbInputs, int nbOutputs) noexcept
+    int pos, nvinfer1::PluginTensorDesc const* inOut, int nbInputs, int nbOutputs) noexcept
 {
-    if (pos == getHostRequestTypesIdx())
+    if (pos == getHostRequestTypesIdx() || pos == getLastTokenIdsIdx()
+        || (mRemovePadding && pos == getHostContextLengthIdx()) || (mPagedState && pos == getSlotMappingIdx()))
     {
         return inOut[pos].type == nvinfer1::DataType::kINT32;
     }
-    else if (pos == getAIdx() || pos == getDeltaBiasIdx() || pos == getDIdx() || pos == nbInputs + 1)
+    else if (pos == getAIdx() || pos == getDeltaBiasIdx() || pos == getDIdx())
     {
         return (inOut[pos].type == nvinfer1::DataType::kFLOAT) && (inOut[pos].format == TensorFormat::kLINEAR);
+    }
+    else if (mPagedState && pos == getStateIdx())
+    {
+        return inOut[pos].type == nvinfer1::DataType::kINT64;
     }
     else
     {
@@ -98,143 +128,237 @@ bool SelectiveScanPlugin::supportsFormatCombination(
     }
 }
 
-void SelectiveScanPlugin::configurePlugin(const nvinfer1::DynamicPluginTensorDesc* in, int nbInputs,
-    const nvinfer1::DynamicPluginTensorDesc* out, int nbOutputs) noexcept
+void SelectiveScanPlugin::configurePlugin(nvinfer1::DynamicPluginTensorDesc const* in, int nbInputs,
+    nvinfer1::DynamicPluginTensorDesc const* out, int nbOutputs) noexcept
 {
 }
 
-size_t SelectiveScanPlugin::getWorkspaceSize(const nvinfer1::PluginTensorDesc* inputs, int nbInputs,
-    const nvinfer1::PluginTensorDesc* outputs, int nbOutputs) const noexcept
+size_t SelectiveScanPlugin::getWorkspaceSize(nvinfer1::PluginTensorDesc const* inputs, int nbInputs,
+    nvinfer1::PluginTensorDesc const* outputs, int nbOutputs) const noexcept
 {
-    return 0;
+    if (!mIsMamba2)
+        return 0;
+
+    int const NUM_BUFFERS = 6;
+    size_t workspaces[NUM_BUFFERS];
+
+    if (mRemovePadding)
+    {
+        int B = inputs[getLastTokenIdsIdx()].dims.d[0];
+        int BxL = inputs[getInputTensorIdx()].dims.d[0]; // num_tokens
+        int H = mNHeads;
+        int P = mDim / H;
+        int G = mNGroups;
+        int N = mDState;
+        int Q = mChunkSize;
+        int BxC = (BxL + Q - 1) / Q + B;
+
+        workspaces[0] = long(BxC) * H * N * P * 2; // g_mxOs_
+        workspaces[1] = long(BxC) * H * N * P * 4; // g_mxSt_ in float
+        workspaces[2] = long(BxC) * H * Q * 4;     // g_mxdc_ in float
+        workspaces[3] = long(BxC) * H * Q * 4;     // g_mxdA_ in float
+        workspaces[4] = long(BxC) * G * Q * Q * 2; // g_mxCB_
+        workspaces[5] = 1024;                      // TMA descs
+    }
+    else
+    {
+        int B = inputs[getInputTensorIdx()].dims.d[0];
+        int L = inputs[getInputTensorIdx()].dims.d[1];
+        int H = mNHeads;
+        int P = mDim / H;
+        int G = mNGroups;
+        int N = mDState;
+        int Q = mChunkSize;
+        int C = (L + Q - 1) / Q;
+
+        workspaces[0] = long(B * C) * H * N * P * 2; // g_mxOs_
+        workspaces[1] = long(B * C) * H * N * P * 4; // g_mxSt_ in float
+        workspaces[2] = long(B * C) * H * Q * 4;     // g_mxdc_ in float
+        workspaces[3] = long(B * C) * H * Q * 4;     // g_mxdA_ in float
+        workspaces[4] = long(B * C) * G * Q * Q * 2; // g_mxCB_
+        workspaces[5] = 1024;                        // TMA descs
+    }
+
+    return calculateTotalWorkspaceSize(workspaces, NUM_BUFFERS);
 }
 
-void SelectiveScanPlugin::setSSMParams(SSMParamsBase& params, const size_t batch, const size_t dim, const size_t seqLen,
-    const size_t dstate, const size_t nChunks, const bool isVariableB, const bool isVariableC, void* statePtr,
-    const void* x, const void* delta, const void* deltaBias, const void* A, const void* B, const void* C, const void* D,
-    const void* z, void* out, const size_t strideXBatch, const size_t strideDtBatch, const size_t strideADim,
-    const size_t strideBBatch, const size_t strideCBatch, const size_t strideZBatch, const size_t strideOutBatch,
-    const size_t strideStateBatch, const size_t strideStateDim, bool deltaSoftplus)
+void SelectiveScanPlugin::setSSMParams(SSMParamsBase& params, const size_t batch, const size_t dim,
+    const size_t maxSeqLen, const size_t numTokens, const size_t dstate, const size_t dtRank, const size_t nHeads,
+    const size_t nGroups, const size_t chunkSize, void* statePtr, void const* x, void const* delta,
+    void const* deltaBias, void const* A, void const* BC, void const* D, void const* z, void* osPtr, void* stPtr,
+    void* dcPtr, void* dAPtr, void* cbPtr, void* descPtr, int const* lastTokenIds, int const* slotMapping, void* out,
+    bool deltaSoftplus, bool removePadding)
 {
     // Reset the parameters
     memset(&params, 0, sizeof(params));
 
     params.batch = batch;
     params.dim = dim;
-    params.seqlen = seqLen;
+    params.max_seqlen = maxSeqLen;
+    params.num_tokens = numTokens;
     params.dstate = dstate;
-    params.n_groups = 1;
-    params.n_chunks = nChunks;
-    params.dim_ngroups_ratio = dim;
+    params.dt_rank = dtRank;
+    params.nheads = nHeads;
+    params.ngroups = nGroups;
+    params.chunk_size = chunkSize;
 
     params.delta_softplus = deltaSoftplus;
-
-    params.is_variable_B = isVariableB;
-    params.is_variable_C = isVariableC;
+    params.remove_padding = removePadding;
+    params.is_mamba2 = mIsMamba2;
 
     // Set the pointers and strides.
     params.u_ptr = const_cast<void*>(x);
     params.delta_ptr = const_cast<void*>(delta);
     params.A_ptr = const_cast<void*>(A);
-    params.B_ptr = const_cast<void*>(B);
-    params.C_ptr = const_cast<void*>(C);
+    params.BC_ptr = const_cast<void*>(BC);
     params.D_ptr = const_cast<void*>(D);
     params.delta_bias_ptr = const_cast<void*>(deltaBias);
     params.out_ptr = out;
     params.x_ptr = statePtr;
     params.z_ptr = const_cast<void*>(z);
-    // All stride are in elements, not bytes.
-    params.A_d_stride = strideADim;
-    params.A_dstate_stride = 1;
-    if (!isVariableB)
-    {
-        params.B_d_stride = dim * dstate;
-    }
-    else
-    {
-        params.B_batch_stride = strideBBatch;
-        params.B_group_stride = strideBBatch;
-    }
-    params.B_dstate_stride = !isVariableB ? dstate : seqLen;
-    if (!isVariableC)
-    {
-        params.C_d_stride = dim * dstate;
-    }
-    else
-    {
-        params.C_batch_stride = strideCBatch;
-        params.C_group_stride = strideCBatch;
-    }
-    params.C_dstate_stride = !isVariableC ? dstate : seqLen;
-    params.u_batch_stride = strideXBatch;
-    params.u_d_stride = seqLen;
-    params.delta_batch_stride = strideDtBatch;
-    params.delta_d_stride = seqLen;
-    params.z_batch_stride = strideZBatch;
-    params.z_d_stride = seqLen;
-    params.out_batch_stride = strideOutBatch;
-    params.out_d_stride = seqLen;
-    params.state_batch_stride = strideStateBatch;
-    params.state_d_stride = strideStateDim;
+    params.Os_ptr = osPtr;
+    params.St_ptr = stPtr;
+    params.dc_ptr = dcPtr;
+    params.dA_ptr = dAPtr;
+    params.CB_ptr = cbPtr;
+    params.desc_ptr = descPtr;
+    params.last_token_ids_ptr = lastTokenIds;
+    params.slot_mapping_ptr = slotMapping;
 }
 
 template <typename T>
-int SelectiveScanPlugin::enqueueImpl(const nvinfer1::PluginTensorDesc* inputDesc,
-    const nvinfer1::PluginTensorDesc* outputDesc, const void* const* inputs, void* const* outputs, void* workspace,
+int SelectiveScanPlugin::enqueueImpl(nvinfer1::PluginTensorDesc const* inputDesc,
+    nvinfer1::PluginTensorDesc const* outputDesc, void const* const* inputs, void* const* outputs, void* workspace,
     cudaStream_t stream)
 {
     // inputs
-    //     0.  input_tensor [batch_size, dim, seq_len]
-    //     1.  state [batch_size, dim, dstate]
-    //     2.  delta [batch_size, dim, seq_len]
-    //     3.  delta_bias [dim]
-    //     4.  A [dim, dstate]
-    //     5.  B [batch_size, dstate, seq_len]
-    //     6.  C [batch_size, dstate, seq_len]
-    //     7.  D [dim]
-    //     8.  z [batch_size, dim, seq_len]
-    //     9.  host_request_types [batch_size] int32. 0: context; 1: generation.
+    //     0.  input_tensor [batch_size, max_seq_len, dim] or [num_tokens, dim]
+    //     1.  state mamba: [batch_size, dstate, dim] or host [1] containing only pointer for paged_state
+    //               mamba2: [batch_size, nheads, dstate, dim] or host [1] containing only pointer for paged_state
+    //     2.  delta, mamba: [batch_size, seq_len, dim] or [num_tokens, dim] for remove_input_padding
+    //                mamba2: [batch_size, seq_len, nheads] or [num_tokens, nheads] for remove_input_padding
+    //     3.  delta_bias, [dim] for mamba, [nheads] for mamba2
+    //     4.  A, [dstate, dim] for mamba, [nheads] for mamba2
+    //     5.  BC, mamba: [batch_size, seq_len, dstate * 2] or [num_tokens, dstate * 2] for remove_input_padding
+    //             mamba2: [batch_size, seq_len, ngroups * dstate * 2] or [num_tokens, ngroups * dstate * 2] for
+    //             remove_input_padding
+    //     6.  D, [dim] for mamba, [nheads] for mamba2
+    //     7.  host_request_types [batch_size] int32. 0: context; 1: generation.
+    //     8.  last_token_ids [batch_size] int32
+    //     9.  host_context_lengths [batch_size] int32, optional for remove_input_padding
+    //    10.  state_slot_mapping [batch_size] int32, optional for paged state
+    //    11.  z [batch_size, max_seq_len, dim] or [num_tokens, dim]
     // outputs
-    //     0. output_tensor [batch_size, dim, seq_len]
-    //     1. state [batch_size, dim, dstate]
-    auto const batch_size = inputDesc[getInputTensorIdx()].dims.d[0];
-    auto const seq_len = inputDesc[getInputTensorIdx()].dims.d[2];
-    auto const stride_state_batch = mDim * mDState;
-    auto const stride_state_dim = mDState;
-    auto const stride_x_batch = mDim * seq_len;
-    auto const stride_dt_batch = mDim * seq_len;
-    auto const stride_A_dim = mDState;
-    auto const stride_B_batch = mDState * seq_len;
-    auto const stride_C_batch = mDState * seq_len;
-    auto const stride_z_batch = mDim * seq_len;
-    auto const stride_out_batch = mDim * seq_len;
+    //     0. output_tensor [batch_size, max_seq_len, dim] or [num_tokens, dim]
+    //     1. state, [batch_size, dstate, dim] for mamba, [batch_size, nheads, dstate, dim] for mamba2
+    auto const batch_size = inputDesc[getHostRequestTypesIdx()].dims.d[0];
+    int max_seq_len;
+    if (mRemovePadding)
+    {
+        int const* host_context_length = static_cast<int const*>(inputs[getHostContextLengthIdx()]);
+        max_seq_len = *std::max_element(host_context_length, host_context_length + batch_size);
+    }
+    else
+    {
+        max_seq_len = inputDesc[getInputTensorIdx()].dims.d[1];
+    }
 
     // only support context or generation, not for both of them
     RequestType const* reqTypes = static_cast<RequestType const*>(inputs[getHostRequestTypesIdx()]);
 
-    auto const n_chunks = (seq_len + 2048 - 1) / 2048;
     SSMParamsBase ssm_params;
-    setSSMParams(ssm_params, batch_size, mDim, seq_len, mDState, n_chunks, mIsVariableB, mIsVariableC, outputs[1],
-        inputs[getInputTensorIdx()], inputs[getDeltaIdx()], inputs[getDeltaBiasIdx()], inputs[getAIdx()],
-        inputs[getBIdx()], inputs[getCIdx()], inputs[getDIdx()], inputs[getZIdx()], outputs[0], stride_x_batch,
-        stride_dt_batch, stride_A_dim, stride_B_batch, stride_C_batch, stride_z_batch, stride_out_batch,
-        stride_state_batch, stride_state_dim, mDeltaSoftplus);
+
+    int const* slotMapping = mPagedState ? static_cast<int const*>(inputs[getSlotMappingIdx()]) : nullptr;
+    void const* z = mZEnabled ? inputs[getZIdx()] : nullptr;
+
+    void* statePtr = mPagedState ? *reinterpret_cast<void**>(const_cast<void*>(inputs[getStateIdx()])) : outputs[1];
+
+    // Workspace pointer shift
+    int8_t* workspace_byte_ptr = reinterpret_cast<int8_t*>(workspace);
+    size_t offset = 0;
+
+    T* mxOs = nullptr;
+    float* mxSt = nullptr;
+    float* mxdc = nullptr;
+    float* mxdA = nullptr;
+    T* mxCB = nullptr;
+    void* descs = nullptr;
+
+    if (!mIsMamba2 || reqTypes[0] == RequestType::kGENERATION) /* no workspace needed */
+        ;
+    else if (mRemovePadding)
+    {
+        int B = inputDesc[getLastTokenIdsIdx()].dims.d[0];
+        int BxL = inputDesc[getInputTensorIdx()].dims.d[0]; // num_tokens
+        int H = mNHeads;
+        int P = mDim / H;
+        int G = mNGroups;
+        int N = mDState;
+        int Q = mChunkSize;
+        int BxC = (BxL + Q - 1) / Q + B;
+
+        mxOs = reinterpret_cast<T*>(nextWorkspacePtr(workspace_byte_ptr, offset, long(BxC) * H * N * P * 2));
+        mxSt = reinterpret_cast<float*>(nextWorkspacePtr(workspace_byte_ptr, offset, long(BxC) * H * N * P * 4));
+        mxdc = reinterpret_cast<float*>(nextWorkspacePtr(workspace_byte_ptr, offset, long(BxC) * H * Q * 4));
+        mxdA = reinterpret_cast<float*>(nextWorkspacePtr(workspace_byte_ptr, offset, long(BxC) * H * Q * 4));
+        mxCB = reinterpret_cast<T*>(nextWorkspacePtr(workspace_byte_ptr, offset, long(BxC) * G * Q * Q * 2));
+        descs = nextWorkspacePtr(workspace_byte_ptr, offset, 1024);
+    }
+    else
+    {
+        int B = inputDesc[getInputTensorIdx()].dims.d[0];
+        int L = inputDesc[getInputTensorIdx()].dims.d[1];
+        int H = mNHeads;
+        int P = mDim / H;
+        int G = mNGroups;
+        int N = mDState;
+        int Q = mChunkSize;
+        int C = (L + Q - 1) / Q;
+
+        mxOs = reinterpret_cast<T*>(nextWorkspacePtr(workspace_byte_ptr, offset, long(B * C) * H * N * P * 2));
+        mxSt = reinterpret_cast<float*>(nextWorkspacePtr(workspace_byte_ptr, offset, long(B * C) * H * N * P * 4));
+        mxdc = reinterpret_cast<float*>(nextWorkspacePtr(workspace_byte_ptr, offset, long(B * C) * H * Q * 4));
+        mxdA = reinterpret_cast<float*>(nextWorkspacePtr(workspace_byte_ptr, offset, long(B * C) * H * Q * 4));
+        mxCB = reinterpret_cast<T*>(nextWorkspacePtr(workspace_byte_ptr, offset, long(B * C) * G * Q * Q * 2));
+        descs = nextWorkspacePtr(workspace_byte_ptr, offset, 1024);
+    }
+
+    int numTokens = inputDesc[getInputTensorIdx()].dims.d[0];
+    if (!mRemovePadding)
+        numTokens *= inputDesc[getInputTensorIdx()].dims.d[1];
+
+    setSSMParams(ssm_params, batch_size, mDim, max_seq_len, numTokens, mDState, mDtRank, mNHeads, mNGroups, mChunkSize,
+        statePtr, inputs[getInputTensorIdx()], inputs[getDeltaIdx()], inputs[getDeltaBiasIdx()], inputs[getAIdx()],
+        inputs[getBCIdx()], inputs[getDIdx()], z, mxOs, mxSt, mxdc, mxdA, mxCB, descs,
+        static_cast<int const*>(inputs[getLastTokenIdsIdx()]), slotMapping, outputs[0], mDeltaSoftplus, mRemovePadding);
 
     if (reqTypes[0] == RequestType::kCONTEXT)
     {
-        invokeSelectiveScan<T, float>(ssm_params, stream);
+        if (mIsMamba2)
+        {
+            invokeChunkScan<T, float>(ssm_params, stream, mDriver.get());
+        }
+        else
+        {
+            invokeSelectiveScan<T, float>(ssm_params, stream);
+        }
     }
     else if (reqTypes[0] == RequestType::kGENERATION)
     {
         invokeSelectiveScanUpdate<T, float>(ssm_params, stream);
     }
+    sync_check_cuda_error(stream);
     return 0;
 }
 
-int SelectiveScanPlugin::enqueue(const nvinfer1::PluginTensorDesc* inputDesc,
-    const nvinfer1::PluginTensorDesc* outputDesc, const void* const* inputs, void* const* outputs, void* workspace,
+int SelectiveScanPlugin::enqueue(nvinfer1::PluginTensorDesc const* inputDesc,
+    nvinfer1::PluginTensorDesc const* outputDesc, void const* const* inputs, void* const* outputs, void* workspace,
     cudaStream_t stream) noexcept
 {
+    if (isBuilding())
+    {
+        return 0;
+    }
     if (mType == DataType::kHALF)
     {
         return enqueueImpl<half>(inputDesc, outputDesc, inputs, outputs, workspace, stream);
@@ -254,7 +378,7 @@ int SelectiveScanPlugin::enqueue(const nvinfer1::PluginTensorDesc* inputDesc,
 
 // IPluginV2Ext Methods
 nvinfer1::DataType SelectiveScanPlugin::getOutputDataType(
-    int index, const nvinfer1::DataType* inputTypes, int nbInputs) const noexcept
+    int index, nvinfer1::DataType const* inputTypes, int nbInputs) const noexcept
 {
     if (index == 0)
     {
@@ -268,19 +392,19 @@ nvinfer1::DataType SelectiveScanPlugin::getOutputDataType(
 
 // IPluginV2 Methods
 
-const char* SelectiveScanPlugin::getPluginType() const noexcept
+char const* SelectiveScanPlugin::getPluginType() const noexcept
 {
     return SELECTIVE_SCAN_PLUGIN_NAME;
 }
 
-const char* SelectiveScanPlugin::getPluginVersion() const noexcept
+char const* SelectiveScanPlugin::getPluginVersion() const noexcept
 {
     return SELECTIVE_SCAN_PLUGIN_VERSION;
 }
 
 int SelectiveScanPlugin::getNbOutputs() const noexcept
 {
-    return 2;
+    return mPagedState ? 1 : 2;
 }
 
 int SelectiveScanPlugin::initialize() noexcept
@@ -292,8 +416,9 @@ void SelectiveScanPlugin::terminate() noexcept {}
 
 size_t SelectiveScanPlugin::getSerializationSize() const noexcept
 {
-    return sizeof(mDim) + sizeof(mDState) + sizeof(mIsVariableB) + sizeof(mIsVariableC) + sizeof(mDeltaSoftplus)
-        + sizeof(mType);
+    return sizeof(mDim) + sizeof(mDState) + sizeof(mDtRank) + sizeof(mNHeads) + sizeof(mNGroups) + sizeof(mChunkSize)
+        + sizeof(mDeltaSoftplus) + sizeof(mType) + sizeof(mRemovePadding) + sizeof(mPagedState) + sizeof(mZEnabled)
+        + sizeof(mIsMamba2);
 }
 
 void SelectiveScanPlugin::serialize(void* buffer) const noexcept
@@ -301,11 +426,17 @@ void SelectiveScanPlugin::serialize(void* buffer) const noexcept
     char *d = static_cast<char*>(buffer), *a = d;
     write(d, mDim);
     write(d, mDState);
-    write(d, mIsVariableB);
-    write(d, mIsVariableC);
+    write(d, mDtRank);
+    write(d, mNHeads);
+    write(d, mNGroups);
+    write(d, mChunkSize);
     write(d, mDeltaSoftplus);
     write(d, mType);
-    assert(d == a + getSerializationSize());
+    write(d, mRemovePadding);
+    write(d, mPagedState);
+    write(d, mZEnabled);
+    write(d, mIsMamba2);
+    TLLM_CHECK(d == a + getSerializationSize());
 }
 
 void SelectiveScanPlugin::destroy() noexcept
@@ -319,79 +450,125 @@ SelectiveScanPluginCreator::SelectiveScanPluginCreator()
 {
     // Fill PluginFieldCollection with PluginField arguments metadata
     mPluginAttributes.clear();
-    mPluginAttributes.emplace_back(PluginField("dim", nullptr, PluginFieldType::kINT32, 16));
-    mPluginAttributes.emplace_back(PluginField("dstate", nullptr, PluginFieldType::kINT32, 16));
-    mPluginAttributes.emplace_back(PluginField("is_variable_B", nullptr, PluginFieldType::kINT32, 1));
-    mPluginAttributes.emplace_back(PluginField("is_variable_C", nullptr, PluginFieldType::kINT32, 1));
-    mPluginAttributes.emplace_back(PluginField("delta_softplus", nullptr, PluginFieldType::kINT32, 1));
-    mPluginAttributes.emplace_back(PluginField("type_id", nullptr, PluginFieldType::kINT32, 1));
+    mPluginAttributes.emplace_back(PluginField("dim", nullptr, PluginFieldType::kINT32));
+    mPluginAttributes.emplace_back(PluginField("dstate", nullptr, PluginFieldType::kINT32));
+    mPluginAttributes.emplace_back(PluginField("dt_rank", nullptr, PluginFieldType::kINT32));
+    mPluginAttributes.emplace_back(PluginField("nheads", nullptr, PluginFieldType::kINT32));
+    mPluginAttributes.emplace_back(PluginField("ngroups", nullptr, PluginFieldType::kINT32));
+    mPluginAttributes.emplace_back(PluginField("chunk_size", nullptr, PluginFieldType::kINT32));
+    mPluginAttributes.emplace_back(PluginField("delta_softplus", nullptr, PluginFieldType::kINT8));
+    mPluginAttributes.emplace_back(PluginField("type_id", nullptr, PluginFieldType::kINT32));
+    mPluginAttributes.emplace_back(PluginField("remove_input_padding", nullptr, PluginFieldType::kINT8));
+    mPluginAttributes.emplace_back(PluginField("paged_state", nullptr, PluginFieldType::kINT8));
+    mPluginAttributes.emplace_back(PluginField("z_enabled", nullptr, PluginFieldType::kINT8));
+    mPluginAttributes.emplace_back(PluginField("is_mamba2", nullptr, PluginFieldType::kINT8));
     mFC.nbFields = mPluginAttributes.size();
     mFC.fields = mPluginAttributes.data();
 }
 
-const char* SelectiveScanPluginCreator::getPluginName() const noexcept
+char const* SelectiveScanPluginCreator::getPluginName() const noexcept
 {
     return SELECTIVE_SCAN_PLUGIN_NAME;
 }
 
-const char* SelectiveScanPluginCreator::getPluginVersion() const noexcept
+char const* SelectiveScanPluginCreator::getPluginVersion() const noexcept
 {
     return SELECTIVE_SCAN_PLUGIN_VERSION;
 }
 
-const PluginFieldCollection* SelectiveScanPluginCreator::getFieldNames() noexcept
+PluginFieldCollection const* SelectiveScanPluginCreator::getFieldNames() noexcept
 {
     return &mFC;
 }
 
-IPluginV2* SelectiveScanPluginCreator::createPlugin(const char* name, const PluginFieldCollection* fc) noexcept
+IPluginV2* SelectiveScanPluginCreator::createPlugin(char const* name, PluginFieldCollection const* fc) noexcept
 {
-    const PluginField* fields = fc->fields;
-    int dim, dstate;
-    bool isVariableB, isVariableC, deltaSoftplus;
-    nvinfer1::DataType type;
+    PluginField const* fields = fc->fields;
+    int dim{};
+    int dstate{};
+    int dtRank{};
+    int nHeads{};
+    int nGroups{};
+    int chunkSize{};
+    bool deltaSoftplus{};
+    bool removePadding{};
+    bool pagedState{};
+    bool zEnabled{};
+    bool isMamab2{};
+    nvinfer1::DataType type{};
     // Read configurations from each fields
     for (int i = 0; i < fc->nbFields; ++i)
     {
-        const char* attrName = fields[i].name;
+        char const* attrName = fields[i].name;
         if (!strcmp(attrName, "dim"))
         {
             TLLM_CHECK(fields[i].type == PluginFieldType::kINT32);
-            dim = static_cast<int>(*(static_cast<const int*>(fields[i].data)));
+            dim = static_cast<int>(*(static_cast<int const*>(fields[i].data)));
         }
         else if (!strcmp(attrName, "dstate"))
         {
             TLLM_CHECK(fields[i].type == PluginFieldType::kINT32);
-            dstate = static_cast<int>(*(static_cast<const int*>(fields[i].data)));
+            dstate = static_cast<int>(*(static_cast<int const*>(fields[i].data)));
         }
-        else if (!strcmp(attrName, "is_variable_B"))
+        else if (!strcmp(attrName, "dt_rank"))
         {
-            TLLM_CHECK(fields[i].type == PluginFieldType::kINT8);
-            isVariableB = static_cast<bool>(*(static_cast<const bool*>(fields[i].data)));
+            TLLM_CHECK(fields[i].type == PluginFieldType::kINT32);
+            dtRank = static_cast<int>(*(static_cast<int const*>(fields[i].data)));
         }
-        else if (!strcmp(attrName, "is_variable_C"))
+        else if (!strcmp(attrName, "nheads"))
         {
-            TLLM_CHECK(fields[i].type == PluginFieldType::kINT8);
-            isVariableC = static_cast<bool>(*(static_cast<const bool*>(fields[i].data)));
+            TLLM_CHECK(fields[i].type == PluginFieldType::kINT32);
+            nHeads = static_cast<int>(*(static_cast<int const*>(fields[i].data)));
+        }
+        else if (!strcmp(attrName, "ngroups"))
+        {
+            TLLM_CHECK(fields[i].type == PluginFieldType::kINT32);
+            nGroups = static_cast<int>(*(static_cast<int const*>(fields[i].data)));
+        }
+        else if (!strcmp(attrName, "chunk_size"))
+        {
+            TLLM_CHECK(fields[i].type == PluginFieldType::kINT32);
+            chunkSize = static_cast<int>(*(static_cast<int const*>(fields[i].data)));
         }
         else if (!strcmp(attrName, "delta_softplus"))
         {
             TLLM_CHECK(fields[i].type == PluginFieldType::kINT8);
-            deltaSoftplus = static_cast<bool>(*(static_cast<const bool*>(fields[i].data)));
+            deltaSoftplus = static_cast<bool>(*(static_cast<bool const*>(fields[i].data)));
         }
         else if (!strcmp(attrName, "type_id"))
         {
             TLLM_CHECK(fields[i].type == PluginFieldType::kINT32);
-            type = static_cast<nvinfer1::DataType>(*(static_cast<const nvinfer1::DataType*>(fields[i].data)));
+            type = static_cast<nvinfer1::DataType>(*(static_cast<nvinfer1::DataType const*>(fields[i].data)));
+        }
+        else if (!strcmp(attrName, "remove_input_padding"))
+        {
+            TLLM_CHECK(fields[i].type == PluginFieldType::kINT8);
+            removePadding = static_cast<bool>(*(static_cast<bool const*>(fields[i].data)));
+        }
+        else if (!strcmp(attrName, "paged_state"))
+        {
+            TLLM_CHECK(fields[i].type == PluginFieldType::kINT8);
+            pagedState = static_cast<bool>(*(static_cast<bool const*>(fields[i].data)));
+        }
+        else if (!strcmp(attrName, "z_enabled"))
+        {
+            TLLM_CHECK(fields[i].type == PluginFieldType::kINT8);
+            zEnabled = static_cast<bool>(*(static_cast<bool const*>(fields[i].data)));
+        }
+        else if (!strcmp(attrName, "is_mamba2"))
+        {
+            TLLM_CHECK(fields[i].type == PluginFieldType::kINT8);
+            isMamab2 = static_cast<bool>(*(static_cast<bool const*>(fields[i].data)));
         }
     }
     try
     {
-        auto* obj = new SelectiveScanPlugin(dim, dstate, isVariableB, isVariableC, deltaSoftplus, type);
+        auto* obj = new SelectiveScanPlugin(dim, dstate, dtRank, nHeads, nGroups, chunkSize, deltaSoftplus, type,
+            removePadding, pagedState, zEnabled, isMamab2);
         obj->setPluginNamespace(mNamespace.c_str());
         return obj;
     }
-    catch (const std::exception& e)
+    catch (std::exception const& e)
     {
         caughtError(e);
     }
@@ -399,7 +576,7 @@ IPluginV2* SelectiveScanPluginCreator::createPlugin(const char* name, const Plug
 }
 
 IPluginV2* SelectiveScanPluginCreator::deserializePlugin(
-    const char* name, const void* serialData, size_t serialLength) noexcept
+    char const* name, void const* serialData, size_t serialLength) noexcept
 {
     // This object will be deleted when the network is destroyed, which will
     // call SelectiveScanPlugin::destroy()
@@ -409,7 +586,7 @@ IPluginV2* SelectiveScanPluginCreator::deserializePlugin(
         obj->setPluginNamespace(mNamespace.c_str());
         return obj;
     }
-    catch (const std::exception& e)
+    catch (std::exception const& e)
     {
         caughtError(e);
     }

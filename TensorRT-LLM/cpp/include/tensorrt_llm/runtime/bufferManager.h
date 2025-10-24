@@ -22,12 +22,20 @@
 #include "tensorrt_llm/runtime/iTensor.h"
 #include <NvInferRuntime.h>
 
+#include <cstring>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
+class BufferManagerTest;
+
 namespace tensorrt_llm::runtime
 {
+
+/// @brief Forward declaration as only used through pointer.
+class CudaMemPool;
+
 //! \brief A helper class for managing memory on host and device.
 class BufferManager
 {
@@ -37,20 +45,36 @@ public:
     using ITensorPtr = ITensor::UniquePtr;
 
     using CudaStreamPtr = std::shared_ptr<CudaStream>;
+    using CudaMemPoolPtr = std::shared_ptr<CudaMemPool>;
 
     //! \brief Construct a BufferManager.
     //!
     //! \param[in] cudaStream The cuda stream to use for all operations on GPU (allocation, de-allocation, copying,
     //! etc.).
-    explicit BufferManager(CudaStreamPtr stream);
+    explicit BufferManager(CudaStreamPtr stream, bool trimPool = false);
+
+    //! \brief Destructor.
+    ~BufferManager()
+    {
+        if (mTrimPool)
+        {
+            memoryPoolTrimTo(0);
+        }
+    }
 
     static auto constexpr kBYTE_TYPE = nvinfer1::DataType::kUINT8;
 
-    //! \brief Allocates an `IBuffer` of the given size on the GPU.
+    //! \brief Allocates an `IBuffer` of the given size on the GPU, using cudaMallocAsync.
     [[nodiscard]] IBufferPtr gpu(std::size_t size, nvinfer1::DataType type = kBYTE_TYPE) const;
 
-    //! \brief Allocates an `ITensor` of the given dimensions on the GPU.
+    //! \brief Allocates an `ITensor` of the given dimensions on the GPU, using cudaMallocAsync.
     [[nodiscard]] ITensorPtr gpu(nvinfer1::Dims dims, nvinfer1::DataType type = kBYTE_TYPE) const;
+
+    //! \brief Allocates an `IBuffer` of the given size on the GPU, using cudaMalloc.
+    [[nodiscard]] static IBufferPtr gpuSync(std::size_t size, nvinfer1::DataType type = kBYTE_TYPE);
+
+    //! \brief Allocates an `ITensor` of the given dimensions on the GPU, using cudaMalloc.
+    [[nodiscard]] static ITensorPtr gpuSync(nvinfer1::Dims dims, nvinfer1::DataType type = kBYTE_TYPE);
 
     //! \brief Allocates an `IBuffer` of the given size on the CPU.
     [[nodiscard]] static IBufferPtr cpu(std::size_t size, nvinfer1::DataType type = kBYTE_TYPE);
@@ -76,6 +100,9 @@ public:
     //! \brief Allocates an `ITensor` of the given dimensions in UVM.
     [[nodiscard]] static ITensorPtr managed(nvinfer1::Dims dims, nvinfer1::DataType type = kBYTE_TYPE);
 
+    //! \brief Allocates an `ITensor` of the given dimensions for NVLS
+    [[nodiscard]] static ITensorPtr ipcNvls(std::set<int> ranks, nvinfer1::Dims dims, nvinfer1::DataType type);
+
     //! \brief Allocates an `IBuffer` of the given size and memory type.
     [[nodiscard]] IBufferPtr allocate(
         MemoryType memoryType, std::size_t size, nvinfer1::DataType type = kBYTE_TYPE) const;
@@ -95,6 +122,9 @@ public:
     {
         return allocate(memoryType, ITensor::makeShape({}), type);
     }
+
+    //! \brief Set the contents of the given `buffer` to value.
+    void setMem(IBuffer& buffer, int32_t value) const;
 
     //! \brief Set the contents of the given `buffer` to zero.
     void setZero(IBuffer& buffer) const;
@@ -171,20 +201,11 @@ public:
     void memoryPoolTrimTo(std::size_t size);
 
 private:
-    void static initMemoryPool(int device);
-
-    std::size_t static memoryPoolReserved(int device);
-
-    std::size_t static memoryPoolUsed(int device);
-
-    std::size_t static memoryPoolFree(int device)
-    {
-        return memoryPoolReserved(device) - memoryPoolUsed(device);
-    }
-
-    void static memoryPoolTrimTo(int device, std::size_t size);
+    friend class ::BufferManagerTest;
 
     CudaStreamPtr mStream;
+    CudaMemPoolPtr mPool;
+    bool const mTrimPool;
 };
 
 } // namespace tensorrt_llm::runtime

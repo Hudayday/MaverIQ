@@ -222,6 +222,9 @@ def main(args):
             elif model_ == 'llama-2-70b': 
                 configs_list = configs_list_llama
                 max_layers = 80
+            elif model_ == 'llama-3-8b':
+                configs_list = configs_list_llama
+                max_layers = 32                
 
             for (tp_deg_, pp_deg_, dtype_, int8_kv_) in [(tp, pp, dtype, kv) for tp, pp, dtype, kv in configs_list if (tp, pp) in [(1, 1), (1, 2), (2, 1)]]:
 

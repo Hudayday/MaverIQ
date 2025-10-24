@@ -15,8 +15,6 @@
 # limitations under the License.
 import argparse
 import datetime
-#from utils.convert import cpu_map_location
-#from utils.nemo import unpack_nemo_ckpt
 import json
 import logging
 import re
@@ -26,8 +24,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from tensorrt_llm._utils import str_dtype_to_torch
-from tensorrt_llm.runtime.lora_manager import LoraConfig
+from tensorrt_llm._utils import str_dtype_to_torch, torch_to_numpy
+from tensorrt_llm.lora_manager import LoraManager
+from tensorrt_llm.models.convert_utils import get_model_path, load_state_dict
 
 log_format = "%(asctime)s %(name)s [%(levelname)s] %(message)s"
 logging.basicConfig(format=log_format)
@@ -46,31 +45,86 @@ def save_val(val, dir, key, tp_num=None, write_npy=False):
 def get_all_lora_weights(lora_weights):
     all_weights = defaultdict(lambda: defaultdict(dict))
     pattern = re.compile(
-        r'.*\.layers\.([0-9]+)\.(self_attn|mlp)\.([a-z_]+)\.lora_(A|B)\.weight.*'
+        r'(.*\.layers\.([0-9]+)\.(self_attn|mlp)\.([a-z_]+))\.(?:lora_(?:(A|B)\.weight|(magnitude)_vector)|weight_(m_wdecomp).weight).*'
+    )
+    moe_pattern = re.compile(
+        r'(.*\.layers\.([0-9]+)\.(block_sparse_moe)\.((experts)\.([0-9]+)\.|)([a-zA-Z0-9_]+))\.(?:lora_(?:(A|B)\.weight|(magnitude)_vector)|weight_(m_wdecomp).weight).*'
     )
     for key, weights in lora_weights.items():
         m = pattern.match(key)
-        if not m:
+        m_moe = moe_pattern.match(key)
+        if m:
+            layer_idx = int(m.group(2))
+            hf_module = m.group(4)
+            inout = m.group(5)
+            dora_magnitude = m.group(6) or m.group(7)
+
+            if inout:
+                inout = "in" if inout == "A" else "out"
+                all_weights[layer_idx][hf_module][inout] = weights
+            elif dora_magnitude:
+                LOGGER.warning(
+                    "Detected DoRA magnitude vector, make sure it was preprocessed and normalized using the proper base model weights"
+                )
+                all_weights[layer_idx][hf_module]["magnitude"] = weights.view(
+                    -1)
+
+        elif m_moe:
+            layer_idx = int(m_moe.group(2))
+            hf_module = m_moe.group(7)
+            inout = m_moe.group(8)
+            dora_magnitude = m_moe.group(9) or m.group(10)
+
+            if inout:
+                inout = "in" if inout == "A" else "out"
+                all_weights[layer_idx][hf_module][inout] = weights
+            elif dora_magnitude:
+                LOGGER.warning(
+                    "Detected DoRA magnitude vector, make sure it was preprocessed and normalized using the proper base model weights"
+                )
+                all_weights[layer_idx][hf_module]["magnitude"] = weights.view(
+                    -1)
+        else:
             print(f"no match {key}")
             continue
-        layer_idx = int(m.group(1))
-        hf_module = m.group(3)
-        inout = "in" if m.group(4) == "A" else "out"
-        all_weights[layer_idx][hf_module][inout] = weights
     return all_weights
+
+
+def preprocess_lora_weights(lora_model):
+    # Swap weights of gate_up_proj
+    for key, value in lora_model.items():
+        if "gate_up_proj.lora_B.weight" in key:
+            print("Swap {}".format(key))
+            original_weights = value.contiguous().clone()
+            half_split = original_weights.shape[0] // 2
+            first_half = original_weights[:half_split, :]
+            second_half = original_weights[half_split:, :]
+            value = torch.cat((second_half, first_half), dim=0)
+            lora_model[key] = value
+    return lora_model
 
 
 hf_modules_to_trtllm_modules = {
     "q_proj": "attn_q",
     "v_proj": "attn_v",
     "k_proj": "attn_k",
+    "qkv_proj": "attn_qkv",
+    "query_key_value": "attn_qkv",
     "o_proj": "attn_dense",
+    "dense": "attn_dense",
     "gate_proj": "mlp_h_to_4h",
     "down_proj": "mlp_4h_to_h",
-    "up_proj": "mlp_gate"
+    "up_proj": "mlp_gate",
+    "gate_up_proj": "mlp_h_to_4h",
+    "c_fc": "mlp_h_to_4h",
+    "c_proj": "mlp_4h_to_h",
+    "w1": "moe_h_to_4h",
+    "w2": "moe_4h_to_h",
+    "w3": "moe_gate",
+    "gate": "moe_router",
 }  # lora modules on llama
 hf_modules_to_module_id = {
-    k: LoraConfig.LORA_MODULE_IDS[v]
+    k: LoraManager.LORA_MODULE_IDS[v]
     for k, v in hf_modules_to_trtllm_modules.items()
 }
 
@@ -80,38 +134,71 @@ def convert_hf_model(model_dir, dtype, out_dir):
     saved_dir.mkdir(parents=True, exist_ok=True)
     with open(f"{model_dir}/adapter_config.json", "r") as f:
         config = json.load(f)
-        config["r"]
-    lora_model = torch.load(f"{model_dir}/adapter_model.bin")
+
+    alpha = config.get("lora_alpha")
+    use_rslora = config.get("use_rslora", False)
+
+    lora_model = load_state_dict(get_model_path(model_dir, "adapter_model"))
+    lora_model = preprocess_lora_weights(lora_model)
     all_weights = get_all_lora_weights(lora_model)
     converted_weights = []
     converted_config = []
+
+    def derive_adapter_size(inout_weight: torch.Tensor) -> int:
+        assert len(inout_weight.shape) == 2
+        dim0, dim1 = inout_weight.shape
+        # assume the hidden dim is the larger of the 2
+        adapter_size = min(dim0, dim1)
+        return adapter_size
+
+    def derive_weights_scale(adapter_size: int, alpha: float,
+                             use_rslora: bool) -> float:
+        if use_rslora:
+            return alpha / np.sqrt(adapter_size)
+        return alpha / adapter_size
+
     for layer_idx, layer_weights in all_weights.items():
         for hf_module, module_weights in layer_weights.items():
             in_weights = module_weights['in']
             out_weights = module_weights['out']
-            in_out_weights = []
-            adapter_size = 0
+            magnitude = module_weights.get("magnitude", None)
+            is_dora = magnitude is not None
+
+            processed_weights = []
+
+            assert len(in_weights.shape) == 2
+            assert len(out_weights.shape) == 2
+            assert not is_dora or len(magnitude.shape) == 1
+
+            adapter_size = derive_adapter_size(in_weights)
+            assert adapter_size == derive_adapter_size(
+                out_weights), "adapter size of A mismatches adapter size of B"
+            scale = derive_weights_scale(adapter_size, alpha, use_rslora)
+
             for w, inout in ((in_weights, "in"), (out_weights, "out")):
-                assert len(w.shape) == 2
-                # assume that the hidden dim is the larger of the 2
                 dim0 = w.shape[0]
                 dim1 = w.shape[1]
-                adapter_size = min(dim0, dim1)
                 # in_weights should have shape [adaper_size, hidden]
                 if dim1 < dim0 and inout == "in":
-                    adapter_size = dim1
                     w = w.transpose(1, 0)
                 # out_weights should have shape [hidden, adapter_size]
                 elif dim0 < dim1 and inout == "out":
-                    adapter_size = dim0
                     w = w.transpose(1, 0)
-
+                if inout == "out":
+                    w = w * scale
                 w = w.contiguous().flatten().to(dtype=str_dtype_to_torch(dtype))
-                in_out_weights.append(w)
-            in_out_weights = torch.concatenate(in_out_weights).flatten()
-            converted_weights.append(in_out_weights)
-            converted_config.append(
-                [hf_modules_to_module_id[hf_module], layer_idx, adapter_size])
+                processed_weights.append(w)
+
+            if is_dora:
+                processed_weights.append(magnitude.contiguous().flatten().to(
+                    dtype=str_dtype_to_torch(dtype)))
+
+            processed_weights = torch.concatenate(processed_weights).flatten()
+            converted_weights.append(processed_weights)
+            converted_config.append([
+                hf_modules_to_module_id[hf_module], layer_idx, adapter_size,
+                1 if is_dora else 0
+            ])
     max_row_size = 0
     for t in converted_weights:
         max_row_size = max(max_row_size, t.shape[0])
@@ -119,9 +206,10 @@ def convert_hf_model(model_dir, dtype, out_dir):
         converted_weights[i] = torch.nn.functional.pad(
             converted_weights[i],
             (0, max_row_size - converted_weights[i].shape[0])).unsqueeze(0)
-    converted_weights = torch.concatenate(
-        converted_weights,
-        dim=0).unsqueeze(0).to(dtype=str_dtype_to_torch(dtype)).cpu().numpy()
+    converted_weights = torch_to_numpy(
+        torch.concatenate(
+            converted_weights,
+            dim=0).unsqueeze(0).to(dtype=str_dtype_to_torch(dtype)).cpu())
     converted_config = torch.tensor(converted_config,
                                     dtype=torch.int32,
                                     device='cpu').unsqueeze(0).numpy()

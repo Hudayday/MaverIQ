@@ -11,98 +11,90 @@
 # distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
 # WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
 # License for the specific language governing permissions and limitations under
-# the License. GoogleTest Preparation - Code block copied from
+# the License.
+
+# GoogleTest Preparation - Code block copied from
 # https://google.github.io/googletest/quickstart-cmake.html
 include(FetchContent)
 FetchContent_Declare(
   googletest
   GIT_REPOSITORY https://github.com/google/googletest.git
-  GIT_TAG release-1.12.1)
+  GIT_TAG v1.15.2)
 FetchContent_MakeAvailable(googletest)
 include(GoogleTest)
 
-find_library_create_target(nvonnxparser nvonnxparser SHARED ${TRT_OUT_DIR}
-                           ${TRT_LIB_DIR})
-
 include_directories(
   ${PROJECT_SOURCE_DIR}/tensorrt_llm/cutlass_extensions/include
-  ${PROJECT_SOURCE_DIR}/include)
+  ${PROJECT_SOURCE_DIR}/include
+  ${3RDPARTY_DIR}/cutlass/include
+  ${3RDPARTY_DIR}/cutlass/tools/util/include
+  ${PROJECT_SOURCE_DIR}/tests/batch_manager
+  ${PROJECT_SOURCE_DIR}/tests/utils)
 
 set(TOP_LEVEL_DIR "${PROJECT_SOURCE_DIR}/..")
 
 add_custom_target(google-tests)
 
 function(add_gtest test_name test_src)
+  set(options NO_GTEST_MAIN NO_TLLM_LINKAGE)
+  cmake_parse_arguments(ARGS "${options}" "${oneValueArgs}" "${multiValueArgs}"
+                        ${ARGN})
   add_executable(${test_name} ${test_src})
 
-  target_link_libraries(
-    ${test_name} PUBLIC ${SHARED_TARGET} gtest_main gmock_main nvonnxparser
-                        nvinfer_plugin_tensorrt_llm)
+  target_link_libraries(${test_name} PUBLIC gmock_main TensorRT::OnnxParser)
+  if(NOT ARGS_NO_GTEST_MAIN)
+    target_link_libraries(${test_name} PUBLIC gtest_main)
+  endif()
+  if(NOT ARGS_NO_TLLM_LINKAGE)
+    target_link_libraries(${test_name} PUBLIC ${SHARED_TARGET}
+                                              nvinfer_plugin_tensorrt_llm)
+    if(WIN32)
+      target_link_libraries(${test_name} PRIVATE context_attention_src)
+    endif()
+  endif()
+  if(ENABLE_MULTI_DEVICE)
+    target_compile_definitions(${test_name} PUBLIC ENABLE_MULTI_DEVICE)
+  endif()
 
   target_compile_features(${test_name} PRIVATE cxx_std_17)
   target_compile_definitions(${test_name}
                              PUBLIC TOP_LEVEL_DIR="${TOP_LEVEL_DIR}")
+
   gtest_discover_tests(
-    ${test_name} PROPERTIES ENVIRONMENT "CUDA_MODULE_LOADING=LAZY"
-                            DISCOVERY_TIMEOUT 30) # Longer timeout needed
-                                                  # because discovery can be
-                                                  # slow on Windows
+    ${test_name}
+    PROPERTIES ENVIRONMENT "CUDA_MODULE_LOADING=LAZY" DISCOVERY_MODE
+               PRE_TEST # WAR for DLL discovery on windows.
+               DISCOVERY_TIMEOUT 30) # Longer timeout needed because discovery
+                                     # can be slow on Windows
   add_dependencies(google-tests ${test_name})
 endfunction()
 
-add_gtest(loraManagerTest runtime/loraManagerTest.cpp)
-add_gtest(loraUtilsTest runtime/loraUtilsTest.cpp)
-add_gtest(attentionKernelTest runtime/transposeKVKernelTest.cpp)
+add_subdirectory(unit_tests)
+
+add_gtest(mpiUtilsTest runtime/mpiUtilsTest.cpp)
+
 add_gtest(gptDecoderTest runtime/gptDecoderTest.cpp)
-add_gtest(gptDecoderBatchTest runtime/gptDecoderBatchTest.cpp)
-add_gtest(gptSessionTest runtime/gptSessionTest.cpp)
-add_gtest(allocatorTest common/allocatorTest.cpp)
-add_gtest(memoryUtilsTest common/memoryUtilsTest.cu)
-add_gtest(mpiUtilsTest common/mpiUtilsTest.cpp)
-add_gtest(quantizationTest common/quantizationTest.cpp)
-add_gtest(stringUtilsTest common/stringUtilsTest.cpp)
-add_gtest(tllmExceptionTest common/tllmExceptionTest.cpp)
-add_gtest(tensorTest common/tensorTest.cpp)
-add_gtest(stlUtilsTest common/stlUtilsTest.cpp)
-add_gtest(tllmRuntimeTest runtime/tllmRuntimeTest.cpp)
-add_gtest(tllmBuffersTest runtime/tllmBuffersTest.cpp)
-add_gtest(bufferManagerTest runtime/bufferManagerTest.cpp)
-add_gtest(runtimeKernelTest runtime/runtimeKernelTest.cpp)
-add_gtest(samplingTest runtime/samplingTest.cpp)
-add_gtest(samplingConfigTest runtime/samplingConfigTest.cpp)
-add_gtest(iTensorTest runtime/iTensorTest.cpp)
-add_gtest(worldConfigTest runtime/worldConfigTest.cpp)
+add_gtest(gptDecoderBatchedTest runtime/gptDecoderBatchedTest.cpp)
 add_gtest(medusaModuleTest runtime/medusaModuleTest.cpp)
-add_gtest(mixtureOfExpertsTest kernels/mixtureOfExpertsTest.cu)
-if(${BUILD_PYT})
-  add_gtest(torchTest runtime/torchTest.cpp)
-  target_link_libraries(torchTest PUBLIC ${TORCH_LIBRARIES})
-endif()
-set(SAMPLING_KERNEL_TEST_SRC
-    kernels/sampling/samplingTest.cpp
-    kernels/sampling/samplingTopKTest.cpp
-    kernels/sampling/samplingTopPTest.cpp
-    kernels/sampling/samplingAirTopPTest.cpp
-    kernels/sampling/samplingPenaltyTest.cpp
-    kernels/sampling/samplingUtilsTest.cu)
-add_gtest(samplingKernelsTest "${SAMPLING_KERNEL_TEST_SRC}")
-add_gtest(weightOnlyKernelTest kernels/weightOnly/weightOnlyKernelTest.cpp)
-add_gtest(decodingKernelsTest kernels/decodingKernelTest.cpp)
-add_gtest(banRepeatNGramsKernelsTest kernels/banRepeatNGramsKernelsTest.cpp)
-add_gtest(stopCriteriaKernelsTest kernels/stopCriteriaKernelsTest.cpp)
-add_gtest(shiftKCacheKernelTest kernels/shiftKCacheKernelTest.cu)
-set(SAMPLING_LAYER_TEST_SRC
-    layers/baseSamplingLayerTest.cpp layers/samplingLayerTest.cpp
-    layers/topKSamplingLayerTest.cpp layers/topPSamplingLayerTest.cpp)
-add_gtest(samplingLayerTest "${SAMPLING_LAYER_TEST_SRC}")
-add_gtest(dynamicDecodeLayerTest layers/dynamicDecodeLayerTest.cpp)
 
-if(BUILD_BATCH_MANAGER)
-  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/batch_manager)
-    add_subdirectory(batch_manager)
-  endif()
+add_gtest(moeLoadBalancerTest runtime/moeLoadBalancerTest.cpp)
+
+add_gtest(sanitizerTest runtime/sanitizerTest.cpp)
+
+add_gtest(eaglePackDataTest kernels/eaglePackDataTest.cpp)
+
+add_gtest(medusaDecodeLayerTest layers/medusaDecodeLayerTest.cpp)
+
+add_gtest(moeLoadBalanceKernelTest kernels/moeLoadBalanceKernelTest.cpp)
+
+add_gtest(eagleLayerTest layers/eagleLayerTest.cpp)
+
+add_subdirectory(utils)
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/batch_manager)
+  add_subdirectory(batch_manager)
 endif()
 
-if(BUILD_EXECUTOR)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/executor)
   add_subdirectory(executor)
 endif()

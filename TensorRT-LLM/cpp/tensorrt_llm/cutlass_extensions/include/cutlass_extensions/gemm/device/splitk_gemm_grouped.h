@@ -1,33 +1,20 @@
-/***************************************************************************************************
- * Copyright (c) 2017 - 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Copyright (c) 2017-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
  *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions are met:
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
  *
- * 1. Redistributions of source code must retain the above copyright notice, this
- * list of conditions and the following disclaimer.
+ *     http://www.apache.org/licenses/LICENSE-2.0
  *
- * 2. Redistributions in binary form must reproduce the above copyright notice,
- * this list of conditions and the following disclaimer in the documentation
- * and/or other materials provided with the distribution.
- *
- * 3. Neither the name of the copyright holder nor the names of its
- * contributors may be used to endorse or promote products derived from
- * this software without specific prior written permission.
- *
- * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
- * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
- * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
- * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
- * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
- * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
- * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
- * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
- * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
- * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- *
- **************************************************************************************************/
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 /*!
   \file
   \brief Based on cutlass/include/cutlass/gemm/kernel/gemm_grouped.h
@@ -65,7 +52,7 @@ namespace device
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
 template <typename T_IN, typename T_OUT>
-__global__ void splitkReduction(T_OUT** out_tensor, const T_IN* in_tensor, const GemmCoord* problem_sizes, int splitk,
+__global__ void splitkReduction(T_OUT** out_tensor, const T_IN* in_tensor, GemmCoord const* problem_sizes, int splitk,
     int64_t* splitk_buffer_offsets)
 {
     // in_tensor: [problem_idx, k_partition, hidden_size]
@@ -73,9 +60,9 @@ __global__ void splitkReduction(T_OUT** out_tensor, const T_IN* in_tensor, const
     //      so, we need to use splitk_buffer_offsets.
     // out_tensor: problem_idx * [hidden_size]
 
-    const int problem_idx = blockIdx.y;
+    int const problem_idx = blockIdx.y;
     GemmCoord problem = problem_sizes[problem_idx];
-    const int hidden_size = problem.m() * problem.n();
+    int const hidden_size = problem.m() * problem.n();
     const T_IN* in_tensor_ = in_tensor + splitk_buffer_offsets[problem_idx] * splitk;
     T_OUT* out_tensor_ = out_tensor[problem_idx];
 
@@ -143,7 +130,7 @@ protected:
 
 private:
     /// Get the number of tiles across all problems in a group
-    static int32_t group_tile_count(const cutlass::gemm::GemmCoord* problem_sizes_ptr, int problem_count)
+    static int32_t group_tile_count(cutlass::gemm::GemmCoord const* problem_sizes_ptr, int problem_count)
     {
         int32_t tiles = 0;
         for (int32_t i = 0; i < problem_count; ++i)
@@ -182,7 +169,7 @@ private:
 
     /// Reorder `data` according to `indices`
     template <typename T>
-    static void reorder_array(T* data, const std::vector<size_t>& indices)
+    static void reorder_array(T* data, std::vector<size_t> const& indices)
     {
         // For now, simply create a copy of the data and then copy over to the original.
         std::vector<T> copy(indices.size());
@@ -314,7 +301,7 @@ public:
 
     /// Computes the number of threadblocks to launch for the grouped kernel
     static int sufficient(
-        const cutlass::gemm::GemmCoord* problem_sizes_ptr = nullptr, int problem_count = 0, int available_sm_count = -1)
+        cutlass::gemm::GemmCoord const* problem_sizes_ptr = nullptr, int problem_count = 0, int available_sm_count = -1)
     {
         // Determine the number of blocks that would be launched to fill up a single
         // wave on the GPU with each SM having maximum occupancy.

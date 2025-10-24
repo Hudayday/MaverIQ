@@ -17,12 +17,10 @@
 
 #include <cuda_fp16.h>
 
-#include "tensorrt_llm/common/cudaUtils.h"
-#include "tensorrt_llm/kernels/penaltyTypes.h"
+#include "tensorrt_llm/kernels/decodingCommon.h"
+#include "tensorrt_llm/runtime/common.h"
 
-namespace tensorrt_llm
-{
-namespace kernels
+namespace tensorrt_llm::kernels
 {
 
 template <typename T>
@@ -30,31 +28,32 @@ struct InvokeBatchApplyPenaltyParams
 {
     T const* const* inputLogits;
     T* outputLogits;
-    const T* biases;
-    int* penaltyWorkspace;
-    const int* penaltyWorkspacePrev;
-    const float* temperatures;
-    const float* repetitionPenalties;
-    const float* presencePenalties;
-    const float* frequencyPenalties;
-    const bool accumulateVocab;
-    const size_t batchSize;
-    const int beamWidth;
-    const int maxSeqLen;
-    const size_t vocabSize;
-    const size_t vocabSizePadded;
-    const int** outputIdsPtr;
-    const int** parentIdsPtr;
-    const int* inputLengths;
-    const int* sequenceLengths;
-    const int* minLengths;
-    const int* endIds;
-    const int* batchSlots;
+    T const* biases;
+    runtime::TokenIdType* penaltyWorkspace;
+    runtime::TokenIdType const* penaltyWorkspacePrev;
+    float const* temperatures;
+    float const* repetitionPenalties;
+    float const* presencePenalties;
+    float const* frequencyPenalties;
+    runtime::SizeType32 batchSize;
+    runtime::SizeType32 beamWidth;
+    runtime::SizeType32 maxSeqLen;
+    runtime::SizeType32 vocabSize;
+    runtime::SizeType32 vocabSizePadded;
+    runtime::TokenIdType const** outputIdsPtr;
+    runtime::SizeType32 const** parentIdsPtr;
+    runtime::SizeType32 const* inputLengths;
+    runtime::SizeType32 const* sequenceLengths;
+    runtime::SizeType32 const* minLengths;
+    runtime::TokenIdType const* endIds;
+    runtime::SizeType32 const* batchSlots;
+    runtime::SizeType32 maxTokensPerStep;
+    runtime::SizeType32 const* tokensPerStep;
+    FinishedState const* finished;
     cudaStream_t stream;
 };
 
 template <typename T>
-void invokeBatchApplyPenalty(const InvokeBatchApplyPenaltyParams<T>& params);
+void invokeBatchApplyPenalty(InvokeBatchApplyPenaltyParams<T> const& params);
 
-} // namespace kernels
-} // namespace tensorrt_llm
+} // namespace tensorrt_llm::kernels

@@ -15,7 +15,6 @@
  * limitations under the License.
  */
 
-#include <stdexcept>
 #ifndef CUDART_VERSION
 #error CUDART_VERSION Undefined!
 #elif (CUDART_VERSION >= 11050)
@@ -25,56 +24,67 @@
 #endif
 
 #include "tensorrt_llm/common/logger.h"
+#include "tensorrt_llm/common/memoryUtils.h"
 #include "tensorrt_llm/common/reduceKernelUtils.cuh"
-#include "tensorrt_llm/common/stringUtils.h"
 #include "tensorrt_llm/kernels/samplingTopKKernels.h"
 
 using namespace tensorrt_llm::common;
+using namespace tensorrt_llm::runtime;
 
-namespace tensorrt_llm
-{
-namespace kernels
+namespace tensorrt_llm::kernels
 {
 
-template <typename T, int BLOCK_SIZE_, int BLOCKS_PER_BEAM_>
-__global__ void topKStage1(const T* __restrict logProbs, T* tmpLogProbs, int* topKTmpIdBuf, T* topKTmpValBuf,
-    const FinishedState* finished, const int maxTopK, const int* topKs, const int vocabSize, const int* endIds,
-    const bool* skipDecode, const int* batchSlots)
+template <typename T, int32_t BLOCK_SIZE_, int32_t BLOCKS_PER_BEAM_>
+__global__ void topKStage1(T const* __restrict logProbs, T const* const* __restrict logProbsPtrs, T* tmpLogProbs,
+    SizeType32* topKTmpIdBuf, T* topKTmpValBuf, FinishedState const* finished, SizeType32 maxTopK,
+    SizeType32 const* topKs, SizeType32 vocabSize, TokenIdType const* endIds, bool const* skipDecode,
+    SizeType32 const* batchSlots, SizeType32 const* tokensPerStep, SizeType32 maxTokensPerStep)
 {
     typedef cub::BlockReduce<TopK_2<T>, BLOCK_SIZE_> BlockReduce;
     __shared__ typename BlockReduce::TempStorage tempStorage;
 
-    int const tid = threadIdx.x;
-    int const bid = blockIdx.x;
+    auto const tid = static_cast<SizeType32>(threadIdx.x);
+    auto const bid = static_cast<SizeType32>(blockIdx.x);
+    auto const tokenIdx = static_cast<SizeType32>(blockIdx.y);
 
     auto const batchId = bid / BLOCKS_PER_BEAM_; // row id for logProbs
-    auto const batchSlot = batchSlots != nullptr ? batchSlots[batchId] : batchId;
+    auto const batchSlot = batchSlots == nullptr ? batchId : batchSlots[batchId];
+    if (tokensPerStep != nullptr && tokenIdx >= tokensPerStep[batchSlot])
+    {
+        return;
+    }
+
     FinishedState const finishState = finished != nullptr ? finished[batchSlot] : FinishedState::empty();
     if ((skipDecode != nullptr && skipDecode[batchSlot]) || (finishState.isSkipDecoding()))
     {
         return;
     }
-    const int blockLane = bid % BLOCKS_PER_BEAM_;                  // block id for a beam
-    const int k = (topKs != nullptr) ? topKs[batchSlot] : maxTopK; // batchId = batch index
 
-    const int logBufIndex = batchId * vocabSize;
-    const int tmpLogBufIndex = batchId * vocabSize;
-    const int tmpTopKBufIndex = batchId * BLOCKS_PER_BEAM_ * maxTopK + blockLane * k;
+    auto const logBufIndex = batchId * maxTokensPerStep * vocabSize + tokenIdx * vocabSize;
+    auto logProbsSlot
+        = logProbsPtrs == nullptr ? logProbs + logBufIndex : logProbsPtrs[batchId * maxTokensPerStep + tokenIdx];
+    auto const blockLane = bid % BLOCKS_PER_BEAM_;                  // block id for a beam
+    auto const k = (topKs != nullptr) ? topKs[batchSlot] : maxTopK; // batchId = batch index
+
+    auto const tmpLogBufIndex = batchId * maxTokensPerStep * vocabSize + tokenIdx * vocabSize;
+    auto const tmpTopKBufIndex = batchId * maxTokensPerStep * BLOCKS_PER_BEAM_ * maxTopK
+        + tokenIdx * BLOCKS_PER_BEAM_ * maxTopK + blockLane * k;
 
     TopK_2<T> partial;
-    const bool IS_FP16 = std::is_same<T, half>::value;
-    const T MAX_T_VAL = (IS_FP16) ? HALF_FLT_MAX : FLT_MAX;
+    bool const IS_FP16 = std::is_same<T, half>::value;
+    T const MAX_T_VAL = (IS_FP16) ? HALF_FLT_MAX : FLT_MAX;
 
     if (finished != nullptr && finishState.isFinished())
     {
-        if (tid < k)
+        if (tid < k && endIds != nullptr) // if returnAllSelectedToken, endIds would not be an input
         {
-            const int index = tmpTopKBufIndex + tid;
-            if (blockLane == 0 && tid == 0)
+            auto const index = tmpTopKBufIndex + tid;
+            // endId=-1 means generation doesn't stop upon encountering a certain token.
+            if (blockLane == 0 && tid == 0 && endIds[batchSlot] > -1)
             {
-                const int endId = endIds[batchSlot];
+                auto const endId = endIds[batchSlot];
                 topKTmpIdBuf[index] = tmpLogBufIndex + endId;
-                topKTmpValBuf[index] = logProbs[logBufIndex + endId];
+                topKTmpValBuf[index] = logProbsSlot[endId];
             }
             else
             {
@@ -85,20 +95,19 @@ __global__ void topKStage1(const T* __restrict logProbs, T* tmpLogProbs, int* to
         return;
     }
 
-    for (int elemId = tid + blockLane * BLOCK_SIZE_; elemId < vocabSize; elemId += BLOCK_SIZE_ * BLOCKS_PER_BEAM_)
+    for (auto elemId = tid + blockLane * BLOCK_SIZE_; elemId < vocabSize; elemId += BLOCK_SIZE_ * BLOCKS_PER_BEAM_)
     {
-        int localIndex = elemId + tmpLogBufIndex;
-        int globalIndex = elemId + logBufIndex;
-        tmpLogProbs[localIndex] = logProbs[globalIndex];
+        auto localIndex = elemId + tmpLogBufIndex;
+        tmpLogProbs[localIndex] = logProbsSlot[elemId];
     }
 
-    for (int ite = 0; ite < k; ite++)
+    for (SizeType32 ite = 0; ite < k; ite++)
     {
         partial.init();
 #pragma unroll
-        for (int elemId = tid + blockLane * BLOCK_SIZE_; elemId < vocabSize; elemId += BLOCK_SIZE_ * BLOCKS_PER_BEAM_)
+        for (auto elemId = tid + blockLane * BLOCK_SIZE_; elemId < vocabSize; elemId += BLOCK_SIZE_ * BLOCKS_PER_BEAM_)
         {
-            int index = elemId + tmpLogBufIndex;
+            auto index = elemId + tmpLogBufIndex;
             partial.insert(tmpLogProbs[index], index);
         }
 
@@ -106,7 +115,7 @@ __global__ void topKStage1(const T* __restrict logProbs, T* tmpLogProbs, int* to
 
         if (tid == 0)
         {
-            const int index = tmpTopKBufIndex + ite;
+            auto const index = tmpTopKBufIndex + ite;
             topKTmpIdBuf[index] = total.p;
             topKTmpValBuf[index] = total.u;
             if (total.p >= 0)
@@ -119,38 +128,51 @@ __global__ void topKStage1(const T* __restrict logProbs, T* tmpLogProbs, int* to
 }
 
 template <typename T, int BLOCK_SIZE_, int BLOCKS_PER_BEAM_>
-__global__ void topKStage2Sampling(const int* __restrict topKTmpIdBuf, T* topKTmpValBuf, int** ids,
-    int* sequenceLengths, const FinishedState* finishedInput, FinishedState* finishedOutput, float* cumLogProbs,
-    float* outputLogProbs, const int maxTopK, const int* topKs, const float topP, const float* topPs,
-    curandState_t* curandstate, const int* endIds, const int vocabSize, const bool* skipDecode, const int* batchSlots,
-    int maxBatchSize, const bool normalizeLogProbs, const bool logitHasProbs)
+__global__ void topKStage2Sampling(SizeType32 const* __restrict topKTmpIdBuf, T* topKTmpValBuf, TokenIdType** idsPtrs,
+    TokenIdType* ids, SizeType32* sequenceLengths, FinishedState const* finishedInput, FinishedState* finishedOutput,
+    float* cumLogProbs, float* outputLogProbs, SizeType32 maxTopK, SizeType32 const* topKs, float topP,
+    float const* topPs, curandState_t* curandState, TokenIdType const* endIds, SizeType32 vocabSize,
+    bool const* skipDecode, SizeType32 const* batchSlots, SizeType32 maxBatchSize, bool normalizeLogProbs,
+    bool logitHasProbs, SizeType32 const* tokensPerStep, SizeType32 maxTokensPerStep, SizeType32 maxSeqLen,
+    bool returnAllSelectedTokensFlag, bool strictTopPBoundary, bool const* returnAllSelectedTokensPerSlot,
+    TokenIdType* outputIdCurrentStep, bool const* skipOutputIdCurrentStep)
 {
     bool const IS_FP16 = std::is_same<T, half>::value;
     T const MAX_T_VAL = (IS_FP16) ? HALF_FLT_MAX : FLT_MAX;
 
-    int const tid = threadIdx.x;
-    auto const batchIdx = blockIdx.x;
-    auto const batchSlot = batchSlots != nullptr ? batchSlots[batchIdx] : batchIdx;
+    auto const tid = static_cast<SizeType32>(threadIdx.x);
+    auto const batchIdx = static_cast<SizeType32>(blockIdx.x);
+    auto const tokenIdx = static_cast<SizeType32>(blockIdx.y);
+    auto const batchSlot = batchSlots == nullptr ? batchIdx : batchSlots[batchIdx];
     FinishedState const finishState = finishedInput != nullptr ? finishedInput[batchSlot] : FinishedState::empty();
     if ((skipDecode != nullptr && skipDecode[batchSlot]) || (finishState.isSkipDecoding()))
     {
         return;
     }
+    if (tokensPerStep != nullptr && tokenIdx >= tokensPerStep[batchSlot])
+    {
+        return;
+    }
 
-    const int k = (topKs != nullptr) ? topKs[batchSlot] : maxTopK;
-    const float probThreshold = (topPs != nullptr) ? topPs[batchSlot] : topP;
-    const int size = k * BLOCKS_PER_BEAM_;
-    const int stride = maxTopK * BLOCKS_PER_BEAM_;
+    auto const k = (topKs != nullptr) ? topKs[batchSlot] : maxTopK;
+    auto const probThreshold = (topPs != nullptr) ? topPs[batchSlot] : topP;
+    auto const size = k * BLOCKS_PER_BEAM_;
+    auto const stride = maxTopK * BLOCKS_PER_BEAM_;
+    auto const returnAllSelectedTokens = returnAllSelectedTokensPerSlot != nullptr
+        ? returnAllSelectedTokensPerSlot[batchSlot]
+        : returnAllSelectedTokensFlag;
+    bool const sampleTokenInSelected = returnAllSelectedTokens && outputIdCurrentStep && curandState
+        && skipOutputIdCurrentStep && !skipOutputIdCurrentStep[batchSlot];
 
     typedef cub::BlockReduce<TopK_2<float>, BLOCK_SIZE_> BlockReduce;
     __shared__ typename BlockReduce::TempStorage tempStorage;
     extern __shared__ char array[];
-    __shared__ float s_sum;
-    T* s_val = topKTmpValBuf + batchIdx * stride;
-    int* s_id = reinterpret_cast<int*>(array);
+    __shared__ float sSum;
+    T* sVal = topKTmpValBuf + (batchIdx * maxTokensPerStep + tokenIdx) * stride;
+    auto* sId = reinterpret_cast<SizeType32*>(array);
     if (tid == 0)
     {
-        s_sum = 0.0f;
+        sSum = 0.0f;
     }
     TopK_2<float> partial;
 
@@ -163,15 +185,15 @@ __global__ void topKStage2Sampling(const int* __restrict topKTmpIdBuf, T* topKTm
         return;
     }
 
-    float* s_val2 = reinterpret_cast<float*>(s_id + k);
+    auto sVal2 = reinterpret_cast<float*>(sId + k);
     float maxLogit;
-    for (int ite = 0; ite < k; ite++)
+    for (SizeType32 ite = 0; ite < k; ite++)
     {
         partial.init();
 #pragma unroll
-        for (int i = tid; i < size; i += BLOCK_SIZE_)
+        for (SizeType32 i = tid; i < size; i += BLOCK_SIZE_)
         {
-            partial.insert((float) s_val[i], i);
+            partial.insert((float) sVal[i], i);
         }
 
         TopK_2<float> total = BlockReduce(tempStorage).Reduce(partial, reduce_topk_op_2<float>);
@@ -182,8 +204,8 @@ __global__ void topKStage2Sampling(const int* __restrict topKTmpIdBuf, T* topKTm
             {
                 maxLogit = total.u;
             }
-            s_id[ite] = total.p;
-            s_val[total.p] = -MAX_T_VAL;
+            sId[ite] = total.p;
+            sVal[total.p] = -MAX_T_VAL;
 
             // when cumLogProbs are computed, topKTmpValBuf (logits_buf_) are
             // already pre-processed by softmax_kernel
@@ -191,52 +213,100 @@ __global__ void topKStage2Sampling(const int* __restrict topKTmpIdBuf, T* topKTm
             {
                 total.u = __expf(total.u - maxLogit);
             }
-            s_val2[ite] = total.u;
-            s_sum += total.u;
+            sVal2[ite] = total.u;
+            sSum += total.u;
         }
         __syncthreads();
     }
 
     if (tid == 0)
     {
-        float randNum = (float) curand_uniform(curandstate + batchSlot) * probThreshold * s_sum;
-        for (int i = 0; i < k; i++)
+        // if we want to return all top k indices, we should not do random sampling for probThreshold
+        auto randNum = (returnAllSelectedTokens || curandState == nullptr)
+            ? static_cast<float>(probThreshold * sSum)
+            : static_cast<float>(curand_uniform(curandState + batchSlot) * probThreshold * sSum);
+        // when a token must still be multinomial sampled when returnAllSelectedTokens == True.
+        auto randNum2 = sampleTokenInSelected
+            ? static_cast<float>(curand_uniform(curandState + batchSlot) * probThreshold * sSum)
+            : 0.0f;
+        auto* outputIdsRequestPtr = idsPtrs == nullptr ? ids + batchSlot * maxSeqLen : idsPtrs[batchSlot];
+        for (SizeType32 ki = 0; ki < k; ki++)
         {
-            float expLogit = s_val2[i];
+            auto expLogit = sVal2[ki];
             randNum = randNum - expLogit;
-            if (randNum <= 0.0f || i == k - 1)
+            if (sampleTokenInSelected)
             {
-                int idx = s_id[i];
-                // If s_id is -1 here we force output token to the last from vocabulary to get vivid indicator of smth
+                randNum2 = randNum2 - expLogit;
+            }
+            if (randNum <= 0.0f || ki == k - 1 || returnAllSelectedTokens)
+            {
+                auto idx = sId[ki];
+                // If sId is -1 here we force output token to the last from vocabulary to get vivid indicator of smth
                 // going wrong for the debug
-                auto outputId = idx != -1 ? topKTmpIdBuf[batchIdx * stride + idx] % vocabSize : vocabSize - 1;
-                auto const curSeqLen = sequenceLengths[batchSlot];
-                ids[batchSlot][curSeqLen] = outputId;
-                if (cumLogProbs != nullptr || outputLogProbs != nullptr)
+                auto outputId = idx != -1
+                    ? topKTmpIdBuf[(batchIdx * maxTokensPerStep + tokenIdx) * stride + idx] % vocabSize
+                    : vocabSize - 1;
+                outputId = outputId == -1 ? vocabSize - 1 : outputId;
+                auto const curSeqLen = sequenceLengths == nullptr ? 0 : sequenceLengths[batchSlot];
+                auto const outIdx = returnAllSelectedTokens ? tokenIdx * maxTopK + ki : curSeqLen + tokenIdx;
+                outputIdsRequestPtr[outIdx] = outputId;
+
+                if (returnAllSelectedTokens)
                 {
-                    float logProb = logf(expLogit);
-                    if (cumLogProbs != nullptr)
-                    {
-                        cumLogProbs[batchSlot] += logProb;
-                    }
+                    // 'outputLogProbs' is the probability induced by the top-k sampling:
+                    // NOT normalized (same way as OpenAI does):
+                    // log_prob = log P(i | i is in vocab) = log(expLogit)
+                    // normalized:
+                    // log_prob = log P(i | i is in top-k) = log(expLogit / sum)
                     if (outputLogProbs != nullptr)
                     {
-                        // 'outputLogProbs' is the probability induced by the top-k sampling:
-                        // NOT normalized (same way as OpenAI does):
-                        // log_prob = log P(i | i is in top-k) = log(expLogit)
-                        // normalized:
-                        // log_prob = log P(i | i is in top-k) = log(expLogit / sum)
-                        outputLogProbs[curSeqLen * maxBatchSize + batchSlot]
-                            = normalizeLogProbs ? logProb - logf(s_sum) : logProb;
+                        // outputLogProbs shape: [maxBatchSize, maxTopK]
+                        auto logProb = logf(expLogit);
+                        auto const normalizedProb = normalizeLogProbs ? logProb - logf(sSum) : logProb;
+                        outputLogProbs[batchSlot * maxTopK + ki] = normalizedProb;
                     }
                 }
-                break;
+                else
+                {
+                    if (cumLogProbs != nullptr || outputLogProbs != nullptr)
+                    {
+                        auto logProb = logf(expLogit);
+                        if (cumLogProbs != nullptr)
+                        {
+                            cumLogProbs[batchSlot] += logProb;
+                        }
+                        if (outputLogProbs != nullptr)
+                        {
+                            auto const normalizedProb = normalizeLogProbs ? logProb - logf(sSum) : logProb;
+                            // outputLogProbs shape: [maxSeqLen, maxBatchSize]
+                            outputLogProbs[curSeqLen * maxBatchSize + batchSlot] = normalizedProb;
+                        }
+                    }
+                    break;
+                }
+
+                if (sampleTokenInSelected && randNum2 <= 0.0f)
+                {
+                    // record the multinomial sampled token when returnAllSelectedTokens == True.
+                    randNum2 = MAX_T_VAL;
+                    outputIdCurrentStep[batchSlot] = outputId;
+                }
+
+                if (returnAllSelectedTokens && randNum <= 0.0f && strictTopPBoundary)
+                {
+                    if (ki < k - 1)
+                    { // not the last k, write a -1 to to log top p tokens boundary for external draft token masking
+                        outputIdsRequestPtr[outIdx + 1] = -1;
+                    }
+                    break;
+                }
             }
         }
-        if (sequenceLengths != nullptr && finishedOutput != nullptr)
+        if (maxTokensPerStep == 1 && !returnAllSelectedTokens && sequenceLengths != nullptr && finishedOutput != nullptr
+            && endIds != nullptr)
         {
-            const int seqLen = sequenceLengths[batchSlot];
-            if (ids[batchSlot][seqLen] == endIds[batchSlot])
+            auto const seqLen = sequenceLengths[batchSlot];
+            if (outputIdsRequestPtr[seqLen] == endIds[batchSlot])
             {
                 finishedOutput[batchSlot].setFinishedEOS();
                 // Do not increase seq len when EOS is generated. Seq len should always contain only tokens to be
@@ -251,76 +321,84 @@ __global__ void topKStage2Sampling(const int* __restrict topKTmpIdBuf, T* topKTm
     }
 }
 
-#define CASE_K(K_MAX, BLOCK_SIZE_1_, BLOCK_SIZE_2_, BLOCKS_PER_BEAM_, normalizeLogProbs)                               \
-    topKStage1<T, BLOCK_SIZE_1_, BLOCKS_PER_BEAM_>                                                                     \
-        <<<batchSize * BLOCKS_PER_BEAM_, BLOCK_SIZE_1_, 0, stream>>>(logProbs, tempLogProbs, topKTmpIdBuf,             \
-            topKTmpValBuf, finishedInput, maxTopK, topKs, vocabSize, endIds, skipDecode, batchSlots);                  \
-    topKStage2Sampling<T, BLOCK_SIZE_2_, BLOCKS_PER_BEAM_>                                                             \
-        <<<batchSize, BLOCK_SIZE_2_, K_MAX * sizeof(int) + K_MAX * sizeof(float), stream>>>(topKTmpIdBuf,              \
-            topKTmpValBuf, ids, sequenceLengths, finishedInput, finishedOutput, cumLogProbs, outputLogProbs, maxTopK,  \
-            topKs, topP, topPs, curandstate, endIds, vocabSize, skipDecode, batchSlots, maxBatchSize,                  \
-            normalizeLogProbs, logitsHasProbs);                                                                        \
-    break;
+#define CASE_K(K_MAX, BLOCK_SIZE_1_, BLOCK_SIZE_2_, BLOCKS_PER_BEAM_)                                                  \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        {                                                                                                              \
+            dim3 grid(params.batchSize* BLOCKS_PER_BEAM_, params.maxTokensPerStep);                                    \
+            dim3 block(BLOCK_SIZE_1_);                                                                                 \
+            topKStage1<T, BLOCK_SIZE_1_, BLOCKS_PER_BEAM_><<<grid, block, 0, stream>>>(params.logProbs,                \
+                params.logProbsPtrs, tempLogProbs, topKTmpIdBuf, topKTmpValBuf, params.finishedInput, params.maxTopK,  \
+                params.topKs, params.vocabSizePadded, params.endIds, params.skipDecode, params.batchSlots,             \
+                params.tokensPerStep, params.maxTokensPerStep);                                                        \
+        }                                                                                                              \
+        {                                                                                                              \
+            dim3 grid(params.batchSize, params.maxTokensPerStep);                                                      \
+            dim3 block(BLOCK_SIZE_2_);                                                                                 \
+            topKStage2Sampling<T, BLOCK_SIZE_2_, BLOCKS_PER_BEAM_>                                                     \
+                <<<grid, block, K_MAX * sizeof(SizeType32) + K_MAX * sizeof(float), stream>>>(topKTmpIdBuf,            \
+                    topKTmpValBuf, params.outputIdsPtrs, params.outputIds, params.sequenceLengths,                     \
+                    params.finishedInput, params.finishedOutput, params.cumLogProbs, params.outputLogProbs,            \
+                    params.maxTopK, params.topKs, params.maxTopP, params.topPs, params.curandState, params.endIds,     \
+                    params.vocabSizePadded, params.skipDecode, params.batchSlots, params.maxBatchSize,                 \
+                    params.normalizeLogProbs, params.logitsHasProbs, params.tokensPerStep, params.maxTokensPerStep,    \
+                    params.maxSeqLen, params.returnAllSelectedTokens, params.strictTopPBoundary,                       \
+                    params.returnAllSelectedTokensPerSlot, params.outputIdCurrentStep,                                 \
+                    params.skipOutputIdCurrentStep);                                                                   \
+        }                                                                                                              \
+    } while (0)
 
 template <typename T>
-void invokeBatchTopKSampling(void* workspace, size_t& workspaceSize, const T* logProbs, int** ids, int* sequenceLengths,
-    const FinishedState* finishedInput, FinishedState* finishedOutput, float* cumLogProbs, float* outputLogProbs,
-    curandState_t* curandstate, const int maxTopK, const int* topKs, const float topP, const float* topPs,
-    const int vocabSizePadded, const int* endIds, const int* batchSlots, cudaStream_t stream, const int batchSize,
-    int maxBatchSize, const bool* skipDecode, const bool normalizeLogProbs, const bool logitsHasProbs)
+void invokeBatchTopKSampling(TopKSamplingKernelParams<T> const& params, cudaStream_t stream)
 {
     TLLM_LOG_TRACE("%s start", __PRETTY_FUNCTION__);
 
+    params.checkParams();
+
     // Not allow an ambiguous inputs topP and topPs.
-    assert(topP == 1.0f || topPs == nullptr);
-    const int vocabSize = vocabSizePadded;
-    const int maxBlockPerBeam = 8;
-    int tempLogProbsBufSize = batchSize * vocabSize;                // type float
-    int topKTmpIdsBufSize = batchSize * maxTopK * maxBlockPerBeam;  // type int
-    int topKTmpValBuf_size = batchSize * maxTopK * maxBlockPerBeam; // type float
+    auto const workspaceSizes
+        = getTopKWorkspaceSizes<T>(params.batchSize, params.maxTokensPerStep, params.maxTopK, params.vocabSizePadded);
 
-    // prevent memory misaligned address
-    tempLogProbsBufSize = (int) (ceil(tempLogProbsBufSize / 4.)) * 4;
-    topKTmpIdsBufSize = (int) (ceil(topKTmpIdsBufSize / 4.)) * 4;
-    topKTmpValBuf_size = (int) (ceil(topKTmpValBuf_size / 4.)) * 4;
-
-    if (workspace == nullptr)
-    {
-        workspaceSize
-            = sizeof(T) * tempLogProbsBufSize + sizeof(int) * topKTmpIdsBufSize + sizeof(T) * topKTmpValBuf_size;
-        return;
-    }
-
-    if (maxTopK == 0)
+    if (params.maxTopK == 0)
     {
         return;
     }
 
-    T* tempLogProbs = (T*) workspace;
-    int* topKTmpIdBuf = (int*) (tempLogProbs + tempLogProbsBufSize);
-    T* topKTmpValBuf = (T*) (topKTmpIdBuf + topKTmpIdsBufSize);
+    std::vector<void*> alignedPointers;
+    calcAlignedPointers(alignedPointers, params.workspace, workspaceSizes);
 
-    int logMaxTopK(0);
-    int recursor(maxTopK - 1);
+    auto tempLogProbs = static_cast<T*>(alignedPointers[0]);
+    auto topKTmpIdBuf = static_cast<SizeType32*>(alignedPointers[1]);
+    auto topKTmpValBuf = static_cast<T*>(alignedPointers[2]);
+
+    SizeType32 logMaxTopK{0};
+    SizeType32 recursor{params.maxTopK - 1};
     while (recursor >>= 1)
+    {
         ++logMaxTopK;
+    }
+
     switch (logMaxTopK)
     {
     case 0:
     case 1:
     case 2:
     case 3: // 0 < maxTopK <= 16
-        CASE_K(16, 128, 128, 8, normalizeLogProbs);
+        CASE_K(16, 128, 128, 8);
+        break;
     case 4: // 16 < maxTopK <= 32
-        CASE_K(32, 256, 128, 8, normalizeLogProbs);
+        CASE_K(32, 256, 128, 8);
+        break;
     case 5: // 32 < maxTopK <= 64
-        CASE_K(64, 256, 256, 8, normalizeLogProbs);
+        CASE_K(64, 256, 256, 8);
+        break;
     case 6:
     case 7:
     case 8:
     case 9: // 64 < maxTopK <= 1024
-        CASE_K(1024, 256, 256, 8, normalizeLogProbs);
-    default: throw std::domain_error(fmtstr("top-k kernel supports 1<=k<=1024 but got k=%d", maxTopK));
+        CASE_K(1024, 256, 256, 8);
+        break;
+    default: TLLM_CHECK_WITH_INFO(false, "TopK kernel supports 1 <= k <= 1024 but got k=%d", params.maxTopK);
     }
 
     TLLM_LOG_TRACE("%s stop", __PRETTY_FUNCTION__);
@@ -328,43 +406,69 @@ void invokeBatchTopKSampling(void* workspace, size_t& workspaceSize, const T* lo
 
 #undef CASE_K
 
-template void invokeBatchTopKSampling(void* workspace, size_t& workspaceSize, const float* logProbs, int** ids,
-    int* sequenceLengths, const FinishedState* finishedInput, FinishedState* finishedOutput, float* cumLogProbs,
-    float* outputLogProbs, curandState_t* curandstate, const int maxTopK, const int* topKs, const float topP,
-    const float* topPs, const int vocabSizePadded, const int* endIds, const int* batchSlots, cudaStream_t stream,
-    const int batchSize, int maxBatchSize, const bool* skipDecode, const bool normalizeLogProbs,
-    const bool logitsHasProbs);
+template void invokeBatchTopKSampling(TopKSamplingKernelParams<float> const& params, cudaStream_t stream);
 
-template void invokeBatchTopKSampling(void* workspace, size_t& workspaceSize, const half* logProbs, int** ids,
-    int* sequenceLengths, const FinishedState* finishedInput, FinishedState* finishedOutput, float* cumLogProbs,
-    float* outputLogProbs, curandState_t* curandstate, const int maxTopK, const int* topKs, const float topP,
-    const float* topPs, const int vocabSizePadded, const int* endIds, const int* batchSlots, cudaStream_t stream,
-    const int batchSize, int maxBatchSize, const bool* skipDecode, const bool normalizeLogProbs,
-    const bool logitsHasProbs);
+template void invokeBatchTopKSampling(TopKSamplingKernelParams<half> const& params, cudaStream_t stream);
 
-template <typename T>
-void invokeTopKSampling(void* workspace, size_t& workspaceSize, const T* logProbs, int** ids, int* sequenceLengths,
-    const FinishedState* finishedInput, FinishedState* finishedOutput, float* cumLogProbs, float* outputLogProbs,
-    curandState_t* curandstate, const int topK, const float topP, const int vocabSizePadded, const int* endIds,
-    const int* batchSlots, cudaStream_t stream, const int batchSize, int maxBatchSize, const bool* skipDecode,
-    const bool normalizeLogProbs, const bool logitsHasProbs)
+__global__ void setupTopKRuntimeArgs(SizeType32 batchSize, ScatterDecodingParamEntry<SizeType32> topK,
+    ScatterDecodingParamEntry<float> topP, SizeType32 const* batchSlots, bool* skipDecode)
 {
-    invokeBatchTopKSampling(workspace, workspaceSize, logProbs, ids, sequenceLengths, finishedInput, finishedOutput,
-        cumLogProbs, outputLogProbs, curandstate, topK, nullptr, topP, nullptr, vocabSizePadded, endIds, batchSlots,
-        stream, batchSize, maxBatchSize, skipDecode, normalizeLogProbs, logitsHasProbs);
+    auto const index = static_cast<SizeType32>(blockIdx.x * blockDim.x + threadIdx.x);
+    for (auto bi = index; bi < batchSize; bi += static_cast<SizeType32>(gridDim.x * blockDim.x))
+    {
+        setupTopKTopPRuntimeArgOne(bi, topK, topP, batchSlots, skipDecode, nullptr, nullptr);
+    }
 }
 
-template void invokeTopKSampling(void* workspace, size_t& workspaceSize, const float* logProbs, int** ids,
-    int* sequenceLengths, const FinishedState* finishedInput, FinishedState* finishedOutput, float* cumLogProbs,
-    float* outputLogProbs, curandState_t* curandstate, const int topK, const float topP, const int vocabSizePadded,
-    const int* endIds, const int* batchSlots, cudaStream_t stream, const int batchSize, int maxBatchSize,
-    const bool* skipDecode, const bool normalizeLogProbs, const bool logitsHasProbs);
+void invokeSetupTopKRuntimeArgs(SizeType32 batchSize, ScatterDecodingParamEntry<SizeType32> topK,
+    ScatterDecodingParamEntry<float> topP, bool* skipDecodePtr, SizeType32 const* batchSlotsPtr, bool onDevice,
+    cudaStream_t stream)
+{
+    if (onDevice)
+    {
+        dim3 block(std::min(static_cast<uint32_t>(batchSize), 256u));
+        dim3 grid(divUp(static_cast<uint32_t>(batchSize), block.x));
+        // support topK up to TOP_K_MAX.
+        setupTopKRuntimeArgs<<<grid, block, 0, stream>>>(batchSize, topK, topP, batchSlotsPtr, skipDecodePtr);
+    }
+    else
+    {
+        for (int bi = 0; bi < batchSize; ++bi)
+        {
+            setupTopKTopPRuntimeArgOne(bi, topK, topP, batchSlotsPtr, skipDecodePtr, nullptr, nullptr);
+        }
+    }
+}
 
-template void invokeTopKSampling(void* workspace, size_t& workspaceSize, const half* logProbs, int** ids,
-    int* sequenceLengths, const FinishedState* finishedInput, FinishedState* finishedOutput, float* cumLogProbs,
-    float* outputLogProbs, curandState_t* curandstate, const int topK, const float topP, const int vocabSizePadded,
-    const int* endIds, const int* batchSlots, cudaStream_t stream, const int batchSize, int maxBatchSize,
-    const bool* skipDecode, const bool normalizeLogProbs, const bool logitsHasProbs);
+__global__ void setupTopKTopPRuntimeArgs(SizeType32 batchSize, ScatterDecodingParamEntry<SizeType32> topK,
+    ScatterDecodingParamEntry<float> topP, SizeType32 const* batchSlots, bool* skipDecodeTopK, bool* skipDecodeTopP)
+{
+    auto const index = static_cast<SizeType32>(blockIdx.x * blockDim.x + threadIdx.x);
+    for (auto bi = index; bi < batchSize; bi += static_cast<SizeType32>(gridDim.x * blockDim.x))
+    {
+        setupTopKTopPRuntimeArgOne(bi, topK, topP, batchSlots, skipDecodeTopK, skipDecodeTopP, nullptr);
+    }
+}
 
-} // namespace kernels
-} // namespace tensorrt_llm
+void invokeSetupTopKTopPRuntimeArgs(SizeType32 batchSize, ScatterDecodingParamEntry<SizeType32> topK,
+    ScatterDecodingParamEntry<float> topP, bool* skipDecodeTopKPtr, bool* skipDecodeTopPPtr,
+    SizeType32 const* batchSlotsPtr, bool onDevice, cudaStream_t stream)
+{
+    if (onDevice)
+    {
+        dim3 block(std::min(static_cast<uint32_t>(batchSize), 256u));
+        dim3 grid(divUp(static_cast<uint32_t>(batchSize), block.x));
+        // support topK up to TOP_K_MAX.
+        setupTopKTopPRuntimeArgs<<<grid, block, 0, stream>>>(
+            batchSize, topK, topP, batchSlotsPtr, skipDecodeTopKPtr, skipDecodeTopPPtr);
+    }
+    else
+    {
+        for (int bi = 0; bi < batchSize; ++bi)
+        {
+            setupTopKTopPRuntimeArgOne(bi, topK, topP, batchSlotsPtr, skipDecodeTopKPtr, skipDecodeTopPPtr, nullptr);
+        }
+    }
+}
+
+} // namespace tensorrt_llm::kernels

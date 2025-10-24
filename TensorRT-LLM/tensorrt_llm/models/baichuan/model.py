@@ -12,13 +12,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from typing import Optional, Union
+
 from ..._utils import pad_vocab_size
 from ...functional import Tensor
 from ...layers import (Attention, AttentionMaskType, ColumnLinear, Embedding,
-                       GatedMLP, PromptTuningEmbedding, RmsNorm)
+                       GatedMLP, RmsNorm)
+from ...mapping import Mapping
 from ...module import Module
 from ..modeling_utils import (DecoderLayerList, DecoderModelForCausalLM,
-                              PretrainedConfig)
+                              PretrainedConfig, QuantConfig)
+from .config import BaichuanConfig
+from .convert import load_weights_from_hf_model
 
 
 class BaichuanDecoderLayer(Module):
@@ -38,9 +43,12 @@ class BaichuanDecoderLayer(Module):
         self.input_layernorm = RmsNorm(normalized_shape=hidden_size,
                                        eps=config.norm_epsilon,
                                        dtype=dtype)
+        layers_range = config.mapping.pp_layers(config.num_hidden_layers)
+        local_layer_idx = layer_idx - layers_range[0]
         self.attention = Attention(
-            hidden_size,
-            config.num_attention_heads,
+            local_layer_idx=local_layer_idx,
+            hidden_size=hidden_size,
+            num_attention_heads=config.num_attention_heads,
             num_kv_heads=config.num_key_value_heads,
             max_position_embeddings=config.max_position_embeddings,
             dtype=dtype,
@@ -100,25 +108,15 @@ class BaichuanModel(Module):
     def __init__(self, config: PretrainedConfig):
         super().__init__()
         hidden_size = config.hidden_size
-        dtype = config.dtype
-        self.use_prompt_tuning = config.use_prompt_tuning
 
-        EmbeddingCls = PromptTuningEmbedding if config.use_prompt_tuning else Embedding
-        self.vocab_embedding = EmbeddingCls(
-            config.vocab_size,
-            config.hidden_size,
-            dtype=config.dtype,
-            tp_size=config.mapping.tp_size
-            if config.use_parallel_embedding else 1,
-            tp_group=config.mapping.tp_group
-            if config.use_parallel_embedding else None,
-            sharding_dim=config.embedding_sharding_dim,
-            tp_rank=config.mapping.tp_rank)
+        self.vocab_embedding = Embedding(config.vocab_size,
+                                         config.hidden_size,
+                                         dtype=config.dtype)
 
         self.layers = DecoderLayerList(BaichuanDecoderLayer, config)
         self.ln_f = RmsNorm(normalized_shape=hidden_size,
                             eps=config.norm_epsilon,
-                            dtype=dtype)
+                            dtype=config.dtype)
 
     def forward(self,
                 input_ids: Tensor,
@@ -131,7 +129,7 @@ class BaichuanModel(Module):
                 prompt_tasks=None,
                 prompt_vocab_size=None):
         args = [prompt_embedding_table, prompt_tasks, prompt_vocab_size
-                ] if self.use_prompt_tuning else []
+                ] if prompt_embedding_table is not None else []
         hidden_states = self.vocab_embedding(input_ids, *args)
 
         hidden_states = self.layers(hidden_states,
@@ -151,6 +149,7 @@ class BaichuanModel(Module):
 
 
 class BaichuanForCausalLM(DecoderModelForCausalLM):
+    config_class = BaichuanConfig
 
     def __init__(self, config: PretrainedConfig):
         transformer = BaichuanModel(config)
@@ -164,3 +163,91 @@ class BaichuanForCausalLM(DecoderModelForCausalLM):
                                tp_size=config.mapping.tp_size,
                                gather_output=True)
         super().__init__(config, transformer, lm_head)
+
+    @classmethod
+    def from_hugging_face(
+            cls,
+            hf_model_or_dir: Union[str, 'transformers.PreTrainedModel'],
+            dtype: str = 'auto',
+            mapping: Optional[Mapping] = None,
+            quant_config: Optional[QuantConfig] = None,
+            **kwargs):
+        ''' Create a BaichuanForCausalLM object from give parameters
+        '''
+        import transformers
+
+        assert hf_model_or_dir is not None
+        if isinstance(hf_model_or_dir, transformers.PreTrainedModel):
+            hf_model = hf_model_or_dir
+            hf_config_or_dir = hf_model.config
+        else:
+            trust_remote_code = kwargs.pop('trust_remote_code', True)
+
+            hf_model = transformers.AutoModelForCausalLM.from_pretrained(
+                hf_model_or_dir,
+                trust_remote_code=trust_remote_code,
+                torch_dtype='auto')
+            hf_config_or_dir = hf_model_or_dir
+
+        config = BaichuanConfig.from_hugging_face(hf_config_or_dir,
+                                                  dtype=dtype,
+                                                  mapping=mapping,
+                                                  quant_config=quant_config,
+                                                  **kwargs)
+
+        weights = load_weights_from_hf_model(hf_model, config)
+
+        model = cls(config)
+        model.load(weights)
+        return model
+
+    @classmethod
+    def quantize(
+        cls,
+        hf_model_dir: str,
+        output_dir: str,
+        dtype: str = 'auto',
+        mapping: Optional[Mapping] = None,
+        quant_config: Optional[QuantConfig] = None,
+        *,
+        device: str = 'cuda',
+        calib_dataset: str = 'cnn_dailymail',
+        calib_batches: int = 512,
+        calib_batch_size: int = 1,
+        calib_max_seq_length: int = 512,
+        random_seed: int = 1234,
+        tokenizer_max_seq_length: int = 2048,
+        **kwargs,
+    ):
+        if quant_config._requires_modelopt_quantization:
+            # modelopt quantization flow
+            super().quantize(hf_model_dir,
+                             output_dir,
+                             dtype=dtype,
+                             mapping=mapping,
+                             quant_config=quant_config,
+                             device=device,
+                             calib_dataset=calib_dataset,
+                             calib_batches=calib_batches,
+                             calib_batch_size=calib_batch_size,
+                             calib_max_seq_length=calib_max_seq_length,
+                             random_seed=random_seed,
+                             tokenizer_max_seq_length=tokenizer_max_seq_length)
+        elif quant_config._requires_calibration:
+            # non-modelopt quantization flow
+            from .convert import quantize
+
+            config = BaichuanConfig.from_hugging_face(hf_model_dir,
+                                                      dtype=dtype,
+                                                      mapping=mapping,
+                                                      quant_config=quant_config,
+                                                      **kwargs)
+            quantize(hf_model_dir,
+                     output_dir,
+                     config=config,
+                     device=device,
+                     calib_dataset=calib_dataset)
+        else:
+            raise ValueError(
+                f"The quant_config ({quant_config}) does not require calibration, try {cls.__name__}.from_hugging_face instead."
+            )

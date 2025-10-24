@@ -12,34 +12,37 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import tempfile
-from pathlib import Path
-from typing import Optional
+import math
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
-from transformers import AutoConfig
+from tensorrt_llm.models.gemma.convert import (QuantizeModifiers, Weights,
+                                               load_gemma_weights_from_hf_model,
+                                               non_modelopt_quantize_if_needed)
+from tensorrt_llm.quantization.mode import (MODELOPT_FLOW_QUANTIZATIONS,
+                                            QuantAlgo)
 
-from tensorrt_llm import profiler
-from tensorrt_llm._utils import pad_vocab_size
-from tensorrt_llm.functional import RotaryScalingType, Tensor, recv, send
-from tensorrt_llm.layers import (MOE, Attention, AttentionMaskType,
-                                 ColumnLinear, Embedding, FusedGatedMLP,
-                                 GatedMLP, MoeConfig, PositionEmbeddingType,
-                                 PromptTuningEmbedding, RmsNorm)
-from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.models.modeling_utils import (DecoderLayerList,
-                                                DecoderModelForCausalLM)
-from tensorrt_llm.module import Module
-from tensorrt_llm.plugin import init_all_reduce_helper
-from tensorrt_llm.quantization import QuantMode
-from tensorrt_llm.runtime.lora_manager import LoraConfig
-from tensorrt_llm.top_model_mixin import TopModelMixin
+from ..._common import default_net
+from ..._utils import pad_vocab_size
+from ...functional import (AllReduceFusionOp, AllReduceParams, LayerNormType,
+                           Tensor, cast, recv, send)
+from ...layers import (Attention, AttentionMaskType, AttentionParams,
+                       ColumnLinear, Embedding, GatedMLP, KeyValueCacheParams,
+                       LoraParams, PositionEmbeddingType, RmsNorm)
+from ...lora_manager import LoraConfig, use_lora
+from ...mapping import Mapping
+from ...module import Module
+from ..modeling_utils import (DecoderLayerList, DecoderModelForCausalLM,
+                              QuantConfig, save_checkpoint, save_config)
+from .config import GemmaConfig
 
-from .weight import load_from_fp8_llama, load_from_hf_llama
+if TYPE_CHECKING:
+
+    from .config import HfConfigOrDir
 
 
 class GemmaDecoderLayer(Module):
 
-    def __init__(self, config, layer_idx):
+    def __init__(self, config: GemmaConfig, layer_idx: int):
         super().__init__()
         self.layer_idx = layer_idx
         self.config = config
@@ -48,96 +51,155 @@ class GemmaDecoderLayer(Module):
                                        eps=config.norm_epsilon,
                                        dtype=config.dtype)
 
+        layers_range = config.mapping.pp_layers(config.num_hidden_layers)
+        self.local_layer_idx = layer_idx - layers_range[0]
+
+        q_scaling = 1.0
+        max_attn_value = 0.0
+        qk_layernorm = False
+        is_sliding = False
+        rotary_base = config.rotary_base
+        rotary_base_local = None
+
+        gemma2_config = config.gemma2_config()
+        gemma3_config = config.gemma3_config()
+        if gemma2_config:
+            q_scaling = math.sqrt(
+                gemma2_config.query_pre_attn_scalar) / math.sqrt(
+                    config.head_size)
+            max_attn_value = config.attn_logit_softcapping or 0.0
+        elif gemma3_config:
+            qk_layernorm = True
+            q_scaling = math.sqrt(
+                gemma3_config.query_pre_attn_scalar) / math.sqrt(
+                    config.head_size)
+            is_sliding = bool(
+                (layer_idx + 1) % gemma3_config.sliding_window_pattern)
+            rotary_base_local = config.rope_local_base_freq
+
         self.attention = Attention(
-            config.hidden_size,
-            config.num_attention_heads,
-            config.num_key_value_heads,
+            local_layer_idx=self.local_layer_idx,
+            hidden_size=config.hidden_size,
+            num_attention_heads=config.num_attention_heads,
+            num_kv_heads=config.num_key_value_heads,
             attention_head_size=config.head_size,
+            qk_layernorm=qk_layernorm,
+            layernorm_type=LayerNormType.RmsNorm,
             max_position_embeddings=config.max_position_embeddings,
             dtype=config.dtype,
             attention_mask_type=AttentionMaskType.causal,
             bias=config.attn_bias,
             position_embedding_type=PositionEmbeddingType.rope_gpt_neox,
-            rotary_embedding_base=config.rotary_base,
+            rotary_embedding_base=rotary_base,
+            rotary_embedding_base_local=rotary_base_local,
             rotary_embedding_scaling=config.rotary_scaling,
             tp_group=config.mapping.tp_group,
             tp_size=config.mapping.tp_size,
             quant_mode=config.quant_mode,
-            enable_pos_shift=config.enable_pos_shift,
-            dense_context_fmha=config.dense_context_fmha,
+            q_scaling=q_scaling,
+            max_attn_value=max_attn_value,
+            is_local=is_sliding,
         )
-        # max_lora_rank=config.max_lora_rank)
 
         mlp_hidden_size = config.hidden_size * 4 if config.intermediate_size is None else config.intermediate_size
 
-        ClsMLP = GatedMLP
-        mlp_kwargs = {}
-        if config.moe_num_experts > 1:
-            ClsMLP = MOE
-            mlp_kwargs = {
-                "moe_config":
-                MoeConfig(
-                    config.moe_num_experts,
-                    config.moe_top_k,
-                    config.moe_tp_mode,
-                    config.moe_normalization_mode,
-                ),
-                "tp_rank":
-                config.mapping.tp_rank,
-            }
-        elif config.use_fused_mlp:
-            ClsMLP = FusedGatedMLP
+        self.mlp = GatedMLP(hidden_size=config.hidden_size,
+                            ffn_hidden_size=mlp_hidden_size,
+                            hidden_act=config.hidden_act,
+                            dtype=config.dtype,
+                            bias=config.mlp_bias,
+                            tp_group=config.mapping.tp_group,
+                            tp_size=config.mapping.tp_size,
+                            quant_mode=config.quant_mode)
 
-        self.mlp = ClsMLP(
-            hidden_size=config.hidden_size,
-            ffn_hidden_size=mlp_hidden_size,
-            hidden_act=config.hidden_act,
-            dtype=config.dtype,
-            bias=config.mlp_bias,
-            tp_group=config.mapping.tp_group,
-            tp_size=config.mapping.tp_size,
-            quant_mode=config.quant_mode,
-            #   max_lora_rank=config.max_lora_rank,
-            **mlp_kwargs)
+        if self.config.inter_layernorms:
+            self.pre_feedforward_layernorm = RmsNorm(
+                normalized_shape=config.hidden_size,
+                eps=config.norm_epsilon,
+                dtype=config.dtype)
+            self.post_feedforward_layernorm = RmsNorm(
+                normalized_shape=config.hidden_size,
+                eps=config.norm_epsilon,
+                dtype=config.dtype)
+
         self.post_layernorm = RmsNorm(normalized_shape=config.hidden_size,
                                       eps=config.norm_epsilon,
                                       dtype=config.dtype)
 
-    def forward(
-            self,
-            hidden_states,
-            attention_mask=None,
-            medusa_packed_mask=None,  # For Medusa support
-            medusa_position_offsets=None,
-            use_cache=False,
-            kv_cache_params=None,
-            attention_params=None,
-            lora_layer_params=None):
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
+    def forward(self,
+                hidden_states: Tensor,
+                attention_mask: Optional[Tensor] = None,
+                use_cache: bool = False,
+                kv_cache_params: Optional[KeyValueCacheParams] = None,
+                attention_params: Optional[AttentionParams] = None,
+                lora_layer_params: Optional[LoraParams] = None,
+                next_layer_input_layernorm_args=None):
+        # assert not (
+        #     default_net().plugin_config.reduce_fusion and self.has_residual_mlp
+        # ), "Custom all reduce and residual mlp can't be enabled at the same time."
+        if default_net(
+        ).plugin_config.reduce_fusion and self.local_layer_idx > 0:
+            hidden_states, residual = hidden_states  #FIXME:AN need to check if appropriate residual value is hidden state is pulled out.
+        else:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
 
         attention_output = self.attention(
             hidden_states,
             attention_mask=attention_mask,
-            medusa_packed_mask=medusa_packed_mask,  # For Medusa support
-            medusa_position_offsets=medusa_position_offsets,
             use_cache=use_cache,
             kv_cache_params=kv_cache_params,
             attention_params=attention_params,
-            lora_layer_params=lora_layer_params)
+            norm_before_bmm1=True,
+            lora_layer_params=lora_layer_params,
+            all_reduce_params=AllReduceParams(
+                fusion_op=AllReduceFusionOp.RESIDUAL_RMS_PREPOST_NORM
+                if default_net().plugin_config.reduce_fusion else
+                AllReduceFusionOp.NONE,
+                residual=residual,
+                norm_weight=self.pre_feedforward_layernorm.weight.value
+                if self.config.inter_layernorms else None,
+                norm_pre_residual_weight=self.post_layernorm.weight.value,
+                eps=self.pre_feedforward_layernorm.eps
+                if self.config.inter_layernorms else 1e-06,
+            ),
+        )
 
         if use_cache:
             attention_output, presents = attention_output
 
-        hidden_states = residual + attention_output
+        if default_net().plugin_config.reduce_fusion:
+            hidden_states, residual = attention_output
+        else:
+            if self.config.inter_layernorms:
+                attention_output = self.post_layernorm(attention_output)
+            hidden_states = residual + attention_output
+            residual = hidden_states
+            if self.config.inter_layernorms:
+                hidden_states = self.pre_feedforward_layernorm(hidden_states)
+            else:
+                hidden_states = self.post_layernorm(hidden_states)
 
-        residual = hidden_states
-        hidden_states = self.post_layernorm(hidden_states)
+        if next_layer_input_layernorm_args is not None:
+            hidden_states = self.mlp(
+                hidden_states,
+                lora_layer_params=lora_layer_params,
+                all_reduce_params=AllReduceParams(
+                    fusion_op=AllReduceFusionOp.RESIDUAL_RMS_PREPOST_NORM
+                    if default_net().plugin_config.reduce_fusion else
+                    AllReduceFusionOp.NONE,
+                    residual=residual,
+                    norm_weight=next_layer_input_layernorm_args[0],
+                    norm_pre_residual_weight=self.post_feedforward_layernorm.
+                    weight.value,
+                    eps=next_layer_input_layernorm_args[1]))
+        else:
+            hidden_states = self.mlp(hidden_states,
+                                     lora_layer_params=lora_layer_params)
 
-        hidden_states = self.mlp(hidden_states,
-                                 lora_layer_params=lora_layer_params)
-
-        hidden_states = residual + hidden_states
+            if self.config.inter_layernorms:
+                hidden_states = self.post_feedforward_layernorm(hidden_states)
+            hidden_states = residual + hidden_states
         if use_cache:
             return (hidden_states, presents)
         return hidden_states
@@ -145,25 +207,14 @@ class GemmaDecoderLayer(Module):
 
 class GemmaModel(Module):
 
-    def __init__(self, config) -> None:
+    def __init__(self, config: GemmaConfig) -> None:
         super().__init__()
-        init_all_reduce_helper()
 
         self.mapping = config.mapping
-        self.use_prompt_tuning = config.use_prompt_tuning
-        EmbeddingCls = PromptTuningEmbedding if config.use_prompt_tuning else Embedding
         if self.mapping.is_first_pp_rank():
-            self.vocab_embedding = EmbeddingCls(
-                num_embeddings=config.vocab_size,
-                embedding_dim=config.hidden_size,
-                dtype=config.dtype,
-                tp_size=self.mapping.tp_size
-                if config.use_parallel_embedding else 1,
-                tp_group=self.mapping.tp_group
-                if config.use_parallel_embedding else None,
-                sharding_dim=config.embedding_sharding_dim,
-                tp_rank=self.mapping.tp_rank,
-            )
+            self.vocab_embedding = Embedding(config.vocab_size,
+                                             config.hidden_size,
+                                             dtype=config.dtype)
 
         self.layers = DecoderLayerList(GemmaDecoderLayer, config)
 
@@ -171,49 +222,38 @@ class GemmaModel(Module):
             self.ln_f = RmsNorm(normalized_shape=config.hidden_size,
                                 eps=config.norm_epsilon,
                                 dtype=config.dtype)
+        self.hidden_size = config.hidden_size
 
-    def forward(
-            self,
-            input_ids,
-            position_ids=None,
-            use_cache=False,
-            attention_mask=None,
-            medusa_position_offsets=None,  # For Medusa support
-            medusa_packed_mask=None,  # For Medusa support
-            kv_cache_params=None,
-            attention_params=None,
-            hidden_states=None,
-            prompt_embedding_table: Optional[Tensor] = None,
-            prompt_tasks: Optional[Tensor] = None,
-            prompt_vocab_size: Optional[Tensor] = None,
-            lora_params=None):
+    def forward(self,
+                input_ids,
+                position_ids=None,
+                use_cache=False,
+                attention_mask=None,
+                kv_cache_params=None,
+                attention_params=None,
+                hidden_states=None,
+                prompt_embedding_table: Optional[Tensor] = None,
+                prompt_tasks: Optional[Tensor] = None,
+                prompt_vocab_size: Optional[Tensor] = None,
+                lora_params=None):
 
-        kv_cache_params.fill_none_tensor_list(len(self.layers))
-
-        if use_cache:
-            presents = []
-
-        ptuning_args = []
-        # if self.use_prompt_tuning:
-        #     ptuning_args = [
-        #         prompt_embedding_table, prompt_tasks, prompt_vocab_size
-        #     ]
+        ptuning_args = [
+            prompt_embedding_table, prompt_tasks, prompt_vocab_size
+        ] if prompt_embedding_table is not None else []
 
         if self.mapping.is_first_pp_rank():
             hidden_states = self.vocab_embedding(input_ids, *ptuning_args)
+            hidden_states = cast(hidden_states * math.sqrt(self.hidden_size),
+                                 hidden_states.dtype)
         else:
             hidden_states = recv(hidden_states, self.mapping.prev_pp_rank())
-
         hidden_states = self.layers.forward(
             hidden_states,
             use_cache=use_cache,
             attention_mask=attention_mask,
             kv_cache_params=kv_cache_params,
             attention_params=attention_params,
-            # all_reduce_workspace=all_reduce_workspace,
             lora_params=lora_params,
-            # medusa_position_offsets=medusa_position_offsets,
-            # medusa_packed_mask=medusa_packed_mask,
         )
 
         if use_cache:
@@ -229,15 +269,15 @@ class GemmaModel(Module):
         return hidden_states
 
 
-class GemmaForCausalLM(DecoderModelForCausalLM, TopModelMixin):
+class GemmaForCausalLM(DecoderModelForCausalLM):
+    config_class = GemmaConfig
 
-    def __init__(self, config):
-
-        self.check_config(config)
+    def __init__(self, config: GemmaConfig):
         transformer = GemmaModel(config)
 
         vocab_size_padded = pad_vocab_size(config.vocab_size,
                                            config.mapping.tp_size)
+
         if config.mapping.is_last_pp_rank():
             lm_head = ColumnLinear(config.hidden_size,
                                    vocab_size_padded,
@@ -253,204 +293,104 @@ class GemmaForCausalLM(DecoderModelForCausalLM, TopModelMixin):
 
         super().__init__(config, transformer, lm_head)
 
+    @staticmethod
+    def _load_gemma_weights_from_hf(hf_model_dir: "HfConfigOrDir",
+                                    trt_llm_config: GemmaConfig, *,
+                                    load_model_on_cpu: bool) -> Weights:
+        """`AutoModelForCausalLM.from_pretrained` will parse the correct gemma, whether Gemma or Gemma2 or future versions."""
+        import transformers
+        hf_gemma = transformers.AutoModelForCausalLM.from_pretrained(
+            hf_model_dir,
+            device_map="cpu" if load_model_on_cpu else "auto",
+            torch_dtype='auto',
+        )
+        weights = load_gemma_weights_from_hf_model(hf_gemma, trt_llm_config)
+        del hf_gemma
+        return weights
+
     @classmethod
     def from_hugging_face(cls,
-                          hf_model_dir,
+                          hf_model_dir: "HfConfigOrDir",
                           dtype='float16',
                           mapping: Optional[Mapping] = None,
-                          quant_mode: Optional[QuantMode] = None,
+                          quant_config: Optional[QuantConfig] = None,
+                          load_model_on_cpu: bool = True,
                           **kwargs):
-        import transformers
-        from transformers import LlamaConfig
+        config = GemmaConfig.from_hugging_face(hf_config_or_dir=hf_model_dir,
+                                               dtype=dtype,
+                                               mapping=mapping,
+                                               quant_config=quant_config,
+                                               **kwargs)
+        model = GemmaForCausalLM(config)
+        weights = cls._load_gemma_weights_from_hf(
+            hf_model_dir, config, load_model_on_cpu=load_model_on_cpu)
+        model.load(weights)
+        return model
 
-        from ...models.modeling_utils import PretrainedConfig
-        cfg = LlamaConfig.from_pretrained(hf_model_dir)
+    NATIVE_QUANT_FLOW = {
+        QuantAlgo.W8A16, QuantAlgo.W4A16,
+        QuantAlgo.W8A8_SQ_PER_CHANNEL_PER_TOKEN_PLUGIN,
+        QuantAlgo.W8A8_SQ_PER_TENSOR_PLUGIN,
+        QuantAlgo.W8A8_SQ_PER_CHANNEL_PER_TENSOR_PLUGIN,
+        QuantAlgo.W8A8_SQ_PER_TENSOR_PER_TOKEN_PLUGIN
+    }
 
-        num_kv_heads = cfg.num_key_value_heads if hasattr(cfg, "num_key_value_heads") \
-            else cfg.num_attention_heads
-        if mapping is None:
-            mapping = Mapping()
-        if quant_mode is None:
-            quant_mode = QuantMode(0)
+    @classmethod
+    def assert_valid_quant_algo(cls, quant_algo: Optional[QuantAlgo]):
+        allowed_quant_values = {
+            None
+        } | cls.NATIVE_QUANT_FLOW | MODELOPT_FLOW_QUANTIZATIONS
+        assert quant_algo in allowed_quant_values, f"{quant_algo} isn't in the allowed `QuantAlgo` values for this model: {allowed_quant_values}"
 
-        cfg.mapping = mapping
+    @classmethod
+    def quantize(
+        cls,
+        hf_model_dir: str,
+        output_dir: str,
+        dtype: str = 'float16',
+        mapping: Optional[Mapping] = None,
+        quant_config: Optional[QuantConfig] = None,
+        *,
+        gemma_config_kwargs: Dict[str, Any] = None,
+        **quantize_kwargs: Dict[str, Any],
+    ):
+        config = GemmaConfig.from_hugging_face(hf_model_dir,
+                                               dtype=dtype,
+                                               mapping=mapping,
+                                               quant_config=quant_config,
+                                               **(gemma_config_kwargs or {}))
 
-        cfg.dtype = dtype
-        cfg.quant_mode = quant_mode
-        moe_config = kwargs.get("moe_config", MoeConfig())
-
-        cfg.norm_epsilon = cfg.rms_norm_eps
-
-        config = {
-            'architecture': cfg.architectures[0],
-            'dtype': cfg.dtype,
-            'logits_dtype': 'float32',
-            'num_hidden_layers': cfg.num_hidden_layers,
-            'num_attention_heads': cfg.num_attention_heads,
-            'hidden_size': cfg.hidden_size,
-            'intermediate_size': cfg.intermediate_size,
-            'num_key_value_heads': cfg.num_key_value_heads,
-            'vocab_size': cfg.vocab_size,
-            'position_embedding_type': 'rope_gpt_neox',
-            'max_position_embeddings': cfg.max_position_embeddings,
-            'hidden_act': cfg.hidden_act,
-            'rotary_base': getattr(cfg, 'rotary_base', 10000.0),
-            'rotary_scaling': getattr(cfg, 'rotary_scaling', None),
-            'norm_epsilon': cfg.rms_norm_eps,
-            'quantization': quant_mode.to_dict(),
-            'mapping': {
-                'world_size': mapping.world_size,
-                'tp_size': mapping.world_size,
-            },
-            'use_parallel_embedding': kwargs.get("use_parallel_embedding",
-                                                 False),
-            'embedding_sharding_dim': kwargs.get("embedding_sharding_dim", 0),
-            'use_prompt_tuning': kwargs.get("use_prompt_tuning", False),
-            'moe_num_experts': moe_config.num_experts,
-            'moe_top_k': moe_config.top_k,
-            'moe_tp_mode': moe_config.tp_mode,
-            'moe_normalization_mode': moe_config.normalization_mode,
-            'use_fused_mlp': kwargs.get("use_fused_mlp", False),
-            'enable_pos_shift': kwargs.get("enable_pos_shift", False),
-            'dense_context_fmha': kwargs.get("dense_context_fmha", False),
-        }
-        if quant_mode.is_int4_weight_only_per_group():
-            config['quantization'].update({
-                'zero': False,
-                'pre_quant_scale': True,
-                'exclude_modules': [],
-            })
-
-        tllm_llama = GemmaForCausalLM(PretrainedConfig.from_dict(config))
-        q_weights = {}
-        if quant_mode.has_any_quant():
-            q_weights = tllm_llama._quantize(hf_model_dir, dtype, cfg, **kwargs)
-
-        # For debug purpose, skip weights loading to be faster
-        if kwargs.get("skip_loading_weights", False):
-            return tllm_llama
-
-        # TODO: support mixtral
-
-        # weights already loaded in _quantize for int4 weight only
-        if not quant_mode.is_int4_weight_only_per_group():
-            hf_model = transformers.LlamaForCausalLM
-            profiler.start("Loading weights from HF")
-            hf_llama = hf_model.from_pretrained(
-                hf_model_dir,
-                device_map={
-                    "model": "cpu",
-                    "lm_head": "cpu",
-                    "embed_tokens": "cpu",
-                    "layers": "cpu",
-                    "norm": "cpu",
-                },  # Load to CPU memory
-                torch_dtype='auto',
+        quant_algo = config.quantization.quant_algo
+        if quant_algo is None and config.quantization.kv_cache_quant_algo is None:
+            raise ValueError(
+                "There is no point in calling `quantize()` if both `quant_algo` and `kv_cache_quant_algo` are `None`"
             )
-
-            weights = load_from_hf_llama(
-                tllm_llama,
-                hf_llama,
-                mapping=mapping,
-                dtype=dtype,
-                # TODO: these shall be outside from_hugging_face too.
-                use_gemm_woq_plugin=kwargs.get("use_gemm_woq_plugin", False),
-                lora_config=kwargs.get("lora_config", LoraConfig()),
-            )
-            profiler.stop("Loading weights from HF")
-            del hf_llama
-            weights.update(q_weights)
-            tllm_llama.load(weights)
+        elif quant_algo in MODELOPT_FLOW_QUANTIZATIONS:
+            super().quantize(hf_model_dir,
+                             output_dir,
+                             dtype=config.dtype,
+                             mapping=config.mapping,
+                             quant_config=config.quantization,
+                             **quantize_kwargs)
+        elif quant_algo in cls.NATIVE_QUANT_FLOW:
+            save_config(config, output_dir=output_dir, log=True)
+            for config in config.for_each_rank():
+                hf_weights = cls._load_gemma_weights_from_hf(
+                    hf_model_dir, config)
+                ranked_weights = non_modelopt_quantize_if_needed(
+                    hf_weights,
+                    model_dir=hf_model_dir,
+                    quantize_modifiers=QuantizeModifiers(),
+                    trt_llm_config=config)
+                save_checkpoint(
+                    output_dir=output_dir,
+                    weights=ranked_weights,
+                    rank=config.mapping.rank,
+                )
+                del hf_weights
         else:
-            tllm_llama.load(q_weights)
-        return tllm_llama
+            cls.assert_valid_quant_algo(quant_algo)
 
-    def _quantize(self, hf_model_dir, dtype, cfg, **kwargs):
-        '''Given the quant_mode set in the Module object, read from given hf model
-           call AMMO to generate quantization scales, and set the scales back the module parameters.
-        '''
-        # use self destructed temporary path if kwargs[quantization_cache_dir] is not specified
-        # sometimes the quantization checkpoint path needs to be saved for debug purpose
-        quantized_temp_dir = tempfile.TemporaryDirectory("llama-quantized")
-        quantized_checkpoint_path = kwargs.get("quantization_cache_dir",
-                                               quantized_temp_dir.name)
-        quantize_lm_head = kwargs.get("quantize_lm_head", False)
-        quant_mode = cfg.quant_mode
-        ammo_qformat = None
-        calib_size = None
-        if quant_mode.has_fp8_qdq() or quant_mode.has_fp8_kv_cache():
-            ammo_qformat = 'fp8'
-            calib_size = 512
-        # TODO: how to distinguish from quant_mode about int4_awq or int4_gptq?
-        elif quant_mode.is_int4_weight_only_per_group():
-            ammo_qformat = 'int4_awq'
-            calib_size = 32
-        assert ammo_qformat is not None
-
-        # local import to avoid pytest issue when importing AMMO and transformers lib
-        from .quantize import quantize_llama_and_export
-        quantize_llama_and_export(hf_model_dir,
-                                  quantized_checkpoint_path,
-                                  ammo_qformat,
-                                  dtype,
-                                  calib_size=calib_size,
-                                  quantize_lm_head=quantize_lm_head)
-
-        ckpt = Path(quantized_checkpoint_path) / "llama_tp1_rank0.npz"
-        assert ckpt.exists(), f"The expecting checkpoint path {ckpt} does not exist" \
-                  "it's likely quantization failed, pls check error logs"
-        hf_config = AutoConfig.from_pretrained(hf_model_dir,
-                                               trust_remote_code=True)
-        if ammo_qformat == 'fp8':
-            return load_from_fp8_llama(
-                str(ckpt),
-                hf_config,
-                cfg.mapping,
-                fp8_kv_cache=quant_mode.has_fp8_kv_cache())
-        else:
-            return load_from_awq_llama(str(ckpt),
-                                       hf_config,
-                                       cfg.mapping,
-                                       dtype=dtype)
-
-    # llama specific setters, user shall has the chance to change the module attributes after
-    # from_hugging_face factory method created the model when these attributes is not included in the huggingface checkpoint
-
-    def rotary_base(self, val):
-        for decoder in self.layers:
-            decoder.attention.rotary_embedding_base = val
-        return self
-
-    def rotary_scaling(self, scaling_type, factor):
-        # TODO: what if there are some other behaviors triggered by the these changes?
-        # should implement these assignment as setters of the Attention Module
-        assert scaling_type in ("linear", "dynamic"), f"Got {scaling_type}"
-        assert factor > 1.0, f"Got {factor}"
-        for decoder in self.layers:
-            decoder.attention.rotary_embedding_scale_type = RotaryScalingType.linear if scaling_type == "linear" else RotaryScalingType.dynamic
-            decoder.attention.rotary_embedding_scale = factor
-        return self
-
-    def default_plugin_config(self, **kwargs):
-        plugin_config = super().default_plugin_config(**kwargs)
-        if self.quant_mode.is_int4_weight_only_per_group():
-            plugin_config.set_weight_only_groupwise_quant_matmul_plugin()
-        return plugin_config
-
-    def check_config(self, config):
-        config.set_if_not_exist('use_parallel_embedding', False)
-        config.set_if_not_exist('embedding_sharding_dim', 0)
-        config.set_if_not_exist('mlp_bias', False)
-        config.set_if_not_exist('attn_bias', False)
-        config.set_if_not_exist('rotary_base', 10000.0)
-        config.set_if_not_exist('rotary_scaling', None)
-        config.set_if_not_exist('enable_pos_shift', False)
-        config.set_if_not_exist('dense_context_fmha', False)
-        config.set_if_not_exist('use_fused_mlp', False)
-        config.set_if_not_exist('moe_num_experts', 0)
-        config.set_if_not_exist('moe_top_k', 0)
-        config.set_if_not_exist('moe_tp_mode',
-                                MoeConfig.ParallelismMode.TENSOR_PARALLEL)
-        config.set_if_not_exist(
-            'moe_normalization_mode',
-            MoeConfig.ExpertScaleNormalizationMode.RENORMALIZE)
+    def use_lora(self, lora_config: LoraConfig) -> None:
+        return use_lora(
+            self, lora_config)  # Use the default trtllm->hf module mapping

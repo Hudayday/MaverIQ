@@ -16,9 +16,9 @@
 
 #pragma once
 
-#include "tensorrt_llm/common/mpiUtils.h"
 #include "tensorrt_llm/runtime/cudaStream.h"
 #include "tensorrt_llm/runtime/iBuffer.h"
+#include "tensorrt_llm/runtime/utils/mpiUtils.h"
 #include "tensorrt_llm/runtime/worldConfig.h"
 
 struct ncclComm;
@@ -42,8 +42,8 @@ public:
     ~NcclCommunicator();
 
     // no copy
-    NcclCommunicator(const NcclCommunicator&) = delete;
-    NcclCommunicator& operator=(const NcclCommunicator&) = delete;
+    NcclCommunicator(NcclCommunicator const&) = delete;
+    NcclCommunicator& operator=(NcclCommunicator const&) = delete;
 
     void send(IBuffer const& buf, int peer, CudaStream const& stream) const
     {

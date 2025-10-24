@@ -1,4 +1,5 @@
 import socket
+import selectors
 import threading
 import queue
 import argparse
@@ -44,6 +45,8 @@ def parse_arguments(args=None):
     parser.add_argument('--client_id',
                         type=str,
                         help="The client id")
+    
+    
     parser.add_argument('--output_mode',
                         type=str,
                         help="Output to txt or send response back",
@@ -184,6 +187,10 @@ def parse_arguments(args=None):
 
 def timeout_handler(signum, frame):
     raise TimeoutError("Function has timed out")
+
+# ================================================================
+# Tensorrt_llm core
+# ================================================================
 
 def load_model(args, runtime_rank):
     '''
@@ -408,162 +415,320 @@ def output_generation(args, batch_input_ids, runner, bad_words_list, stop_words_
         signal.alarm(0)
     return outputs
 
-def inference_task(args, inference_queue, result_queue, runner, tokenizer, prompt_template, pad_id, end_id, comm, timeout = 150):
+# ================================================================
+# Utility helpers
+# ================================================================
+
+def parse_address(addr):
+    """Parse 'host:port' into (host, int(port))."""
+    host, port = addr.split(':')
+    return host, int(port)
+
+
+def connect_to_node(addr):
+    """Create and connect a TCP socket to the given address."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.connect(parse_address(addr))
+    s.setblocking(False)
+    return s
+
+
+# ================================================================
+# InferenceNode definition
+# ================================================================
+
+'''
+(controller)
+     │
+     │ ① controller tells NodeA: add task prev=controller:5000 next=localhost:6000
+     ▼
+(NodeA)
+     ├── actively connects prev (controller:5000) ✅
+     └── starts listening on localhost:6000 for next node 🔄
+
+(NodeB)
+     ├── later receives: add task prev=localhost:6000 next=None
+     └── actively connects prev (NodeA:6000) ✅
+'''
+
+class InferenceNode:
+    def __init__(self, task_id=None, prev_node=None, next_node=None, output_mode=None):
+        '''
+        task_id: current task id
+        prev_node: socket or address (host:port) of previous node
+        next_node: socket or address (host:port) of next node
+        output_mode: 
+            'response' -> send to next node / controller
+            'txt' -> write output to file (for final node)
+        '''
+        self.task_id = task_id
+        self.output_mode = output_mode
+        self.prev_node = None
+        self.next_node_listener = None
+        self.next_node = None
+
+        # prev_node always actively connects (controller or upper node)
+        if prev_node and prev_node != "controller":
+            self.prev_node = self._init_socket(prev_node, is_next=False)
+        elif prev_node == "controller":
+            # controller socket already connected, do nothing
+            pass
+
+        # next_node: only create listener if address given
+        if next_node and next_node != "controller":
+            self.next_node_listener = self._init_socket(next_node, is_next=True)
+
+    def is_ready(self):
+        """Return True if both upstream (prev) and downstream (next) are connected."""
+        return (self.prev_node is not None) and (self.next_node is not None)
+
+    def _init_socket(self, node, is_next=False):
+        if node is None:
+            return None
+        # If it's the next_node (downstream), create a listening socket
+        if is_next:
+            host, port = node.split(':')
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind((host, int(port)))
+            s.listen(1)
+            s.setblocking(False)
+            print(f"[LISTEN] Waiting for next node connection on {host}:{port}")
+            return s  # passive listening socket
+        else:
+            # For prev_node: actively connect as client
+            host, port = node.split(':')
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.connect((host, int(port)))
+            s.setblocking(False)
+            print(f"[CONNECT] Connected to previous node {host}:{port}")
+            return s
+
+    def sending_outputs(self, args, result):
+        """Send result downstream or dump to text file."""
+        if self.output_mode == 'response' and self.next_node:
+            send_msg(self.next_node, ','.join(result).encode())
+
+        elif self.output_mode == 'txt':
+            if self.next_node:
+                send_msg(self.next_node, 'finished'.encode())
+            with open(f'{OUTPUTS_DIR}/{args.client_id}_{self.task_id}_output_records.csv', 'a') as file:
+                writer = csv.writer(file, escapechar='\\', quoting=csv.QUOTE_NONE)
+                writer.writerow([args.client_id, self.task_id] + result)
+
+# ================================================================
+# Main inference process
+# ================================================================
+
+def inference_task(args, inference_queue, result_queue, runner, tokenizer, 
+                   prompt_template, pad_id, end_id, comm, timeout=150):
+
     runtime_rank = tensorrt_llm.mpi_rank()
-    should_continue = False
-    try:
-        if runtime_rank == 0:
-            host = socket.gethostname()
-            port = 5000
-            client_id = args.client_id
-            client_socket.connect((host, port))
-            #client_socket.sendall(client_id.encode())
-            send_msg(client_socket, client_id.encode())
-            print(f'{client_id}: Connected to server on {host}:{port}')
+    socket_task_map = {}     # socket -> set(task_ids)
+    task_table = {}
+    sel = selectors.DefaultSelector()
+    inference_queue = queue.Queue()
 
-        #threading.Thread(target=sending_outputs, args=(args, result_queue, client_socket), daemon=True).start()
-
+    # ------------------------------------------------------------
+    # Worker thread: performs GPU inference sequentially
+    # ------------------------------------------------------------
+    def inference_worker():
         while True:
-        
-            if runtime_rank == 0:
-                #data = client_socket.recv(8192).decode()
-                data = recv_msg(client_socket).decode()
-                if not data:
-                    print(f'{client_id}: Server closed the connection.')
-                    break
-
-                print(f'{client_id}: Received from server:', data)
-
-                if data == 'exit':
-                    current_pid = os.getpid()
-                    os.kill(current_pid, signal.SIGTERM)
-                #inference_queue.put(data)
-                #data = inference_queue.get() 
-                try:
-                    req_id, start_time, inputs = data.split(maxsplit=2)
-                except ValueError as e:
-                    sending_outputs(args, 'EMPTY INPUT')
-                #inputs = ast.literal_eval(inputs)
-                #print(f'input!:{inputs}')
-                if inputs == None:
-                    sending_outputs(args, 'EMPTY INPUT')
-                #inputs = inputs[0:500]
-                #print(f'input!:{inputs}')
-                if start_time == '0':
-                    start_time = time.time()
-            else:
-                inputs = None
-
-            inputs = comm.bcast(inputs, root=0)
-
-            #print(f"Get gogo {inputs}")
-
-            bad_words_list = None
-            stop_words_list = None
-
-            model_name, model_version = read_model_name(args.engine_dir)
-            batch_input_ids = parse_input(tokenizer=tokenizer,
-                                        input_text=inputs,
-                                        prompt_template=prompt_template,
-                                        input_file=args.input_file,
-                                        add_special_tokens=args.add_special_tokens,
-                                        max_input_length=args.max_input_length,
-                                        pad_id=pad_id,
-                                        num_prepend_vtokens=args.num_prepend_vtokens,
-                                        model_name=model_name,
-                                        model_version=model_version,
-                                        as_serving=True)
-            input_lengths = [x.size(0) for x in batch_input_ids]
-            torch.cuda.synchronize()
-            
-            if runtime_rank == 0:
-                print(f'input!:{batch_input_ids}')
-                #tensorrt_llm.profiler.start("tmp")
-                
-
             try:
+                task_id, req_id, start_time, inputs = inference_queue.get()
+                if task_id not in task_table:
+                    print(f"[WARN] Unknown task {task_id}")
+                    continue
+
+                infNode = task_table[task_id]
+
+                model_name, model_version = read_model_name(args.engine_dir)
+                batch_input_ids = parse_input(
+                    tokenizer=tokenizer,
+                    input_text=inputs,
+                    prompt_template=prompt_template,
+                    input_file=args.input_file,
+                    add_special_tokens=args.add_special_tokens,
+                    max_input_length=args.max_input_length,
+                    pad_id=pad_id,
+                    num_prepend_vtokens=args.num_prepend_vtokens,
+                    model_name=model_name,
+                    model_version=model_version,
+                    as_serving=True
+                )
+
+                input_lengths = [x.size(0) for x in batch_input_ids]
+                torch.cuda.synchronize()
                 this_time = time.time()
-                outputs = output_generation(args, batch_input_ids, runner, bad_words_list, stop_words_list, pad_id, end_id, timeout)
-                end_time = time.time()
-            except TimeoutError as e:
-                if runtime_rank == 0:
-                    result_queue.put('TIMEOUT ERROR')
-                continue
 
-            #print("[Client Start] Performing inference on data:", inputs)
-            #if runtime_rank == 0:
-                #tensorrt_llm.profiler.start("tmp")
-                
-
-            if runtime_rank==0:
-                
-                print(
-                        f"batch_size: {len(batch_input_ids)}, latency: {tensorrt_llm.profiler.elapsed_time_in_sec('tmp')} sec, but I think it is {end_time - this_time} sec"
+                try:
+                    outputs = output_generation(
+                        args, batch_input_ids, runner, 
+                        bad_words_list=None, stop_words_list=None,
+                        pad_id=pad_id, end_id=end_id, timeout=timeout
                     )
+                    end_time = time.time()
+                except TimeoutError:
+                    print(f"[ERROR] Inference timeout on task {task_id}")
+                    continue
 
+                # Decode and format outputs
                 output_ids = outputs['output_ids']
                 sequence_lengths = outputs['sequence_lengths']
-                context_logits = None
-                generation_logits = None
-                if runner.gather_context_logits:
-                    context_logits = outputs['context_logits']
-                if runner.gather_generation_logits:
-                    generation_logits = outputs['generation_logits']
-                
                 batch_size, num_beams, _ = output_ids.size()
 
-                #print('inference finished')
-
                 for batch_idx in range(batch_size):
-                    inputs = output_ids[batch_idx][0][:input_lengths[batch_idx]].tolist(
-                    )
-                    input_text = tokenizer.decode(inputs)
-                    
-                    #print(f'Input [Text {batch_idx}]: \"{input_text}\"')
                     for beam in range(num_beams):
                         output_begin = input_lengths[batch_idx]
                         output_end = sequence_lengths[batch_idx][beam]
-                        outputs = output_ids[batch_idx][beam][
-                            output_begin:output_end].tolist()
-                        output_text = tokenizer.decode(outputs)
-                        torch.cuda.synchronize()
-                        #print(
-                        #    f'Output [Text {batch_idx} Beam {beam}]: \"{output_text}\"') 
-                        #end_time = time.time()
-                        result = [f'{req_id}',f'{end_time - float(start_time)}',f'{end_time - this_time}',output_text.replace('\n', 'CHANGELINE').replace(',','COMMA')]
-                        #result = req_id + ',' + start_time + ','+ f'{end_time}' + ',' + output_text
-                        #print(result)
-                        #result_queue.put(result)
-                        sending_outputs(args, result)
+                        output_tokens = output_ids[batch_idx][beam][output_begin:output_end].tolist()
+                        output_text = tokenizer.decode(output_tokens).replace('\n', 'CHANGELINE').replace(',', 'COMMA')
+                        result = [
+                            f"{req_id}",
+                            f"{end_time - float(start_time)}",
+                            f"{end_time - this_time}",
+                            output_text
+                        ]
+                        infNode.sending_outputs(args, result)
+
+            except Exception as e:
+                print(f"[ERROR] Worker crashed: {e}")
+
+    # ------------------------------------------------------------
+    # Selector: handle all sockets (controller + prev_nodes)
+    # ------------------------------------------------------------
+    def register_socket(sock, role, task_id=None):
+        """Register socket with selector and record which task(s) use it."""
+        if sock is None:
+            return
+        sock.setblocking(False)
+        sel.register(sock, selectors.EVENT_READ, (role, task_id))
+        socket_task_map.setdefault(sock, set()).add(task_id)
+
+    def unregister_socket_if_unused(sock):
+        """Unregister and close socket only when no task is using it."""
+        if sock is None:
+            return
+        # Remove this task from the socket's task set
+        task_ids = socket_task_map.get(sock, set())
+        if task_ids:
+            # task_id will be removed in remove_task() below
+            if not task_ids:  # no tasks left
+                try:
+                    sel.unregister(sock)
+                except Exception:
+                    pass
+                sock.close()
+                socket_task_map.pop(sock, None)
+
+    # ------------------------------------------------------------
+    # Initialization: connect to controller (rank 0 only)
+    # ------------------------------------------------------------
+    if runtime_rank == 0:
+        host = socket.gethostname()
+        port = 5000 # controller
+        client_id = args.client_id
+        client_socket.connect((host, port))
+        send_msg(client_socket, client_id.encode())
+        print(f"[INFO] {client_id}: Connected to controller at {host}:{port}")
+        register_socket(client_socket, "controller")
+
+        # Start the background inference worker
+        threading.Thread(target=inference_worker, daemon=True).start()
+
+    # ------------------------------------------------------------
+    # Main event loop (blocking, zero latency)
+    # ------------------------------------------------------------
+    try:
+        while True:
+            events = sel.select(timeout=None)  # Blocks until a socket has data
+            for key, _ in events:
+                role, task_id = key.data
+                sock = key.fileobj
+                data = recv_msg(sock).decode()
+                if not data:
+                    continue
+
+                if role == "controller":
+                    tokens = data.split()
+                    cmd = tokens[0]
+
+                    if cmd == "exit":
+                        os.kill(os.getpid(), signal.SIGTERM)
+
+                    elif cmd == "add":
+                        _, task_id, prev_addr, next_addr, output_mode = tokens
+                        node = InferenceNode(task_id, prev_addr, next_addr, output_mode)
+                        task_table[task_id] = node
+                        print(f"[ADD] Task {task_id} registered.")
+
+                        # Register upstream (prev node) socket — active connect
+                        if node.prev_node:
+                            register_socket(node.prev_node, "prev", task_id)
+
+                        # Register downstream listener — passive accept
+                        if node.next_node_listener:
+                            register_socket(node.next_node_listener, "listen", task_id)
+
+                        if (node.next_node_listener is None) and (prev_addr == "controller"):
+                            msg = f"TASK_READY {task_id} {socket.gethostname()}"
+                            send_msg(client_socket, msg.encode())
+                            print(f"[INFO] {task_id} connected to controller; ready signal sent.")
+
+                    elif cmd == "remove":
+                        _, task_id = tokens
+                        if task_id in task_table:
+                            node = task_table.pop(task_id)
+
+                            # Remove this task_id from each socket's mapping
+                            for sock in [node.prev_node, node.next_node]:
+                                if sock in socket_task_map:
+                                    socket_task_map[sock].discard(task_id)
+                                    # If no more tasks use this socket, unregister & close it
+                                    if not socket_task_map[sock]:
+                                        try:
+                                            sel.unregister(sock)
+                                        except Exception:
+                                            pass
+                                        sock.close()
+                                        del socket_task_map[sock]
+
+                            print(f"[REMOVE] Task {task_id} removed safely.")
+
+                    elif cmd == "inference":
+                        # inference <task_id> <req_id> <start_time> <text>
+                        try:
+                            _, task_id, req_id, start_time, inputs = data.split(maxsplit=4)
+                            inference_queue.put((task_id, req_id, start_time, inputs))
+                        except ValueError:
+                            print("[WARN] Malformed inference command")
+
+                elif role == "prev":
+                    # Data from upstream node (input text)
+                    inference_queue.put((task_id, "req_auto", time.time(), data))
+
+                elif role == "listen":
+                    # Next Node connection
+                    conn, addr = sock.accept()
+                    conn.setblocking(False)
+                    node = task_table[task_id]
+                    node.next_node = conn
+                    register_socket(conn, "next", task_id)
+                    print(f"[ACCEPT] Next node connected from {addr} for task {task_id}")
+
+                    if node.is_ready():
+                        # send "TASK_READY" to controller
+                        msg = f"TASK_READY {task_id} on client {args.client_id} {socket.gethostname()}"
+                        send_msg(client_socket, msg.encode())
+                        print(f"[INFO] {task_id} fully connected; notified controller.")
 
     except ConnectionRefusedError:
-        if runtime_rank==0:
-            print(f'{client_id}: Failed to connect to the server. Please make sure the server is running.')
+        if runtime_rank == 0:
+            print(f"[ERROR] {client_id}: Cannot connect to controller. Is it running?")
     finally:
-        if runtime_rank==0:
+        if runtime_rank == 0:
             client_socket.close()
-            inference_queue.put("exit")
-
-
-def sending_outputs(args, result):
-    global client_socket
-
-    #while True:
-    #if not result_queue.empty():
-    #    result = result_queue.get()
-        #output mode
-    if args.output_mode == 'response':    
-        send_msg(client_socket, ','.join(result).encode())
-        #client_socket.send(','.join(result).encode())
-    elif args.output_mode == 'txt': 
-        send_msg(client_socket, 'finished'.encode())
-        #client_socket.send('finished'.encode())
-        with open(f'{OUTPUTS_DIR}/{args.client_id}_output_records.csv', 'a') as file:
-            writer = csv.writer(file, escapechar='\\', quoting=csv.QUOTE_NONE)
-            formatted_string = [args.client_id] + result
-            writer.writerow(formatted_string)  
-                
-                                   
+            inference_queue.put(("exit", None, None, None))          
 
 
 def io_thread(args, client_id, host, port, inference_queue, result_queue):

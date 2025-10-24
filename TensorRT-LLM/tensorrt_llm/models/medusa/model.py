@@ -12,19 +12,26 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from collections import OrderedDict
 
-import tensorrt as trt
+import json
+from typing import Optional, Union
 
+from transformers import AutoModelForCausalLM
+
+from tensorrt_llm._utils import numpy_to_torch
 from tensorrt_llm.models.llama.model import LLaMAForCausalLM
+from tensorrt_llm.models.medusa.weight import load_medusa_hf
+from tensorrt_llm.models.qwen.model import QWenForCausalLM
 
 from ..._common import default_net
 from ..._utils import pad_vocab_size
-from ...functional import ACT2FN, Tensor, stack
+from ...functional import ACT2FN, stack
 from ...layers import ColumnLinear
 from ...mapping import Mapping
 from ...module import Module, ModuleList
-from ..generation_mixin import GenerationMixin
+from ..modeling_utils import PretrainedModel, QuantConfig
+from .config import MedusaConfig
+from .weight import convert_hf_llama
 
 
 class MedusaLayer(Module):
@@ -83,109 +90,178 @@ class MedusaHead(Module):
         return self.lm_head(hidden_states)
 
 
-class MedusaForCausalLm(LLaMAForCausalLM):
+# MedusaForCausalLm is a thin wrapper that picks parent class for GenericMedusaForCausalLM.
+# All medusa functionality is defined in GenericMedusaForCausalLM.
+class MedusaForCausalLm(PretrainedModel):
+    config_class = MedusaConfig
 
-    def __init__(self, config):
-
+    def __init__(self, config: MedusaConfig):
         super().__init__(config)
-        self.num_medusa_heads = config.num_medusa_heads
-        self.num_medusa_layers = config.num_medusa_layers
-        self.hidden_size = config.hidden_size
-        self.vocab_size = config.vocab_size
-        vocab_size_padded = pad_vocab_size(self.vocab_size,
-                                           config.mapping.tp_size)
-        self.medusa_heads = ModuleList([
-            MedusaHead(num_layers=self.num_medusa_layers,
-                       hidden_size=config.hidden_size,
-                       vocab_size=vocab_size_padded,
-                       hidden_act=config.hidden_act,
-                       dtype=config.dtype,
-                       mapping=config.mapping)
-            for _ in range(self.num_medusa_heads)
-        ])
-        self.max_medusa_token_len = config.max_draft_len
 
-    def forward(self, *args, **kwargs):
-        output_original = True
-        hidden_states = super().forward(*args, **kwargs)
+        BaseLM = QWenForCausalLM if hasattr(
+            config,
+            "model_type") and "qwen" in config.model_type else LLaMAForCausalLM
 
-        if kwargs['use_cache']:
-            if default_net().plugin_config.paged_kv_cache:
-                lm_logits, hidden_states = hidden_states
+        class GenericMedusaForCausalLM(BaseLM):
+
+            def __init__(self, config: MedusaConfig):
+                super().__init__(config)
+                self.num_medusa_heads = config.num_medusa_heads
+                self.num_medusa_layers = config.num_medusa_layers
+                self.hidden_size = config.hidden_size
+                self.vocab_size = config.vocab_size
+                vocab_size_padded = pad_vocab_size(self.vocab_size,
+                                                   config.mapping.tp_size)
+                self.medusa_heads = ModuleList([
+                    MedusaHead(num_layers=self.num_medusa_layers,
+                               hidden_size=config.hidden_size,
+                               vocab_size=vocab_size_padded,
+                               hidden_act=config.hidden_act,
+                               dtype=config.dtype,
+                               mapping=config.mapping)
+                    for _ in range(self.num_medusa_heads)
+                ])
+                self.max_medusa_token_len = config.max_draft_len
+
+            def forward(self, *args, **kwargs):
+                output_original = True
+                hidden_states = super().forward(*args, **kwargs)
+
+                if kwargs['use_cache']:
+                    if default_net().plugin_config.paged_kv_cache:
+                        lm_logits, hidden_states, _ = hidden_states
+                    else:
+                        lm_logits, presents, hidden_states = hidden_states
+
+                if self.mapping.is_last_pp_rank():
+                    medusa_logits = []
+                    for i in range(self.num_medusa_heads):
+                        medusa_logits.append(
+                            self.medusa_heads[i](hidden_states))
+                    # [num_medusa_heads, batch_size, num_medusa_tokens + 1, padded_vocab_size].
+                    # Remove padding [num_medusa_heads, batch_size * num_medusa_tokens + 1, padded_vocab_size].
+                    medusa_logits = stack(medusa_logits, dim=0)
+                    medusa_logits.mark_output('medusa_logits',
+                                              self.config.logits_dtype)
+                else:
+                    hidden_states.mark_output('hidden_states_output',
+                                              self.config.dtype)
+
+                if kwargs['use_cache'] and default_net(
+                ).plugin_config.paged_kv_cache == False:
+                    if self.mapping.is_last_pp_rank():
+                        if output_original:
+                            return (medusa_logits, lm_logits, presents)
+                        return (medusa_logits, presents)
+                    return (hidden_states, presents)
+                else:
+                    if self.mapping.is_last_pp_rank():
+                        if output_original:
+                            return medusa_logits, lm_logits
+                        return medusa_logits
+                    return hidden_states
+
+            def prepare_inputs(self, *args, **kwargs):
+                kwargs['speculative_decoding_draft_tokens_external'] = False
+                kwargs['max_draft_len'] = self.max_medusa_token_len
+                return super().prepare_inputs(*args, **kwargs)
+
+        self.model = GenericMedusaForCausalLM(config)
+
+    # Specialization to redirect accesses to self.model
+    def __getattribute__(self, name):
+        if name == 'model' or '__' in name:
+            return object.__getattribute__(self, name)
+        else:
+            model = object.__getattribute__(self, 'model')
+            return model.__getattribute__(name)
+
+    # Override specialized __setattr__ defined in Module
+    def __setattr__(self, name, value) -> None:
+        object.__setattr__(self, name, value)
+
+    @classmethod
+    def from_hugging_face(
+            cls,
+            hf_model_or_dir: Union[str, 'transformers.PreTrainedModel'],
+            dtype: str = 'auto',
+            mapping: Optional[Mapping] = None,
+            quant_config: Optional[QuantConfig] = None,
+            **kwargs):
+        import transformers
+
+        assert hf_model_or_dir is not None
+        speculative_model_dir = kwargs.get('speculative_model_dir', None)
+
+        use_preloading = isinstance(hf_model_or_dir,
+                                    transformers.PreTrainedModel)
+        if use_preloading:
+            hf_model = hf_model_or_dir
+            hf_config_or_dir = hf_model.config
+        else:
+            hf_model_dir = hf_model_or_dir
+            hf_config_or_dir = hf_model_or_dir
+
+        config = MedusaConfig.from_hugging_face(hf_config_or_dir,
+                                                dtype=dtype,
+                                                mapping=mapping,
+                                                quant_config=quant_config,
+                                                **kwargs)
+
+        # ModelOpt ckpt has combined base model and Medusa-head
+        is_modelopt_ckpt = True if not speculative_model_dir else False
+
+        if not use_preloading:
+            trust_remote_code = kwargs.pop('trust_remote_code', True)
+
+            if is_modelopt_ckpt:
+                hf_model = LLaMAForCausalLM.from_hugging_face(
+                    hf_model_dir,
+                    dtype,
+                    mapping=mapping,
+                    quant_config=quant_config,
+                    **kwargs)
             else:
-                lm_logits, presents, hidden_states = hidden_states
+                hf_model = AutoModelForCausalLM.from_pretrained(
+                    hf_model_dir,
+                    torch_dtype="auto",
+                    trust_remote_code=trust_remote_code)
 
-        if self.mapping.is_last_pp_rank():
-            medusa_logits = []
-            for i in range(self.num_medusa_heads):
-                medusa_logits.append(self.medusa_heads[i](hidden_states))
-            # [num_medusa_heads, batch_size, num_medusa_tokens + 1, padded_vocab_size].
-            # Remove padding [num_medusa_heads, batch_size * num_medusa_tokens + 1, padded_vocab_size].
-            medusa_logits = stack(medusa_logits, dim=0)
-            medusa_logits.mark_output('medusa_logits', self.config.logits_dtype)
+                assert isinstance(hf_model, transformers.PreTrainedModel)
+
+        if is_modelopt_ckpt:
+            weights = {
+                name: numpy_to_torch(param.raw_value)
+                for name, param in hf_model.named_parameters()
+            }
         else:
-            hidden_states.mark_output('hidden_states_output', self.config.dtype)
+            weights = convert_hf_llama(
+                hf_model,
+                config.mapping,
+                dtype='float16',
+                use_parallel_embedding=config.use_parallel_embedding)
 
-        if kwargs['use_cache'] and default_net(
-        ).plugin_config.paged_kv_cache == False:
-            if self.mapping.is_last_pp_rank():
-                if output_original:
-                    return (medusa_logits, lm_logits, presents)
-                return (medusa_logits, presents)
-            return (hidden_states, presents)
+        model = cls(config)
+
+        if is_modelopt_ckpt:
+            num_medusa_heads = config.config.num_medusa_heads
+            num_medusa_layers = config.config.num_medusa_layers
+            speculative_model_dir = hf_model_or_dir
         else:
-            if self.mapping.is_last_pp_rank():
-                if output_original:
-                    return medusa_logits, lm_logits
-                return medusa_logits
-            return hidden_states
+            config_file = speculative_model_dir / "config.json"
+            with open(config_file) as fp:
+                model_config = json.load(fp)
 
-    def prepare_inputs(self, *args, **kwargs):
-        kwargs['max_draft_len'] = self.max_medusa_token_len
-        inputs = super().prepare_inputs(*args, **kwargs)
-        num_profiles = len(inputs['input_ids'].profiles)
-        max_gen_token_len = self.max_medusa_token_len + 1
-        medusa_mask_len_range = [[0, max_gen_token_len, max_gen_token_len]
-                                 ] * num_profiles
-        medusa_position_len_range = [[0, max_gen_token_len, max_gen_token_len]
-                                     ] * num_profiles
-        # # 32 bits packed mask aligned.
-        num_packed_medusa_masks = (self.max_medusa_token_len + 1 + 32 - 1) // 32
-        packed_medusa_mask_len_range = [[0, 1, num_packed_medusa_masks]
-                                        ] * num_profiles
-
-        # batch beam range (different sequence may have different medusa offsets or packed masks).
-        bb_range_cxt = GenerationMixin.default_range(kwargs['max_batch_size'])
-        bb_range_gen = GenerationMixin.default_range(kwargs['max_batch_size'] *
-                                                     kwargs['max_beam_width'])
-        # enable_two_optimization_profiles
-        if num_profiles == 2:
-            bb_range = [bb_range_cxt, bb_range_gen]
-        else:
-            bb_range = [bb_range_gen]
-
-        # medusa position offsets that are fixed during the whole session.
-        # it will be shared among all sequences.
-        medusa_position_offsets = Tensor(
-            name='medusa_position_offsets',
-            dtype=trt.int32,
-            shape=[-1, -1],
-            dim_range=OrderedDict([
-                ('batch_size_beam_width', bb_range),
-                ('medusa_position_ids_dim0', medusa_position_len_range),
-            ]),
-        )
-
-        medusa_packed_mask = Tensor(
-            name='medusa_packed_mask',
-            dtype=trt.int32,
-            shape=[-1, -1, -1],
-            dim_range=OrderedDict([
-                ('batch_size_beam_width', bb_range),
-                ('medusa_packed_mask_dim0', medusa_mask_len_range),
-                ('medusa_packed_mask_dim1', packed_medusa_mask_len_range),
-            ]),
-        )
-        inputs['medusa_packed_mask'] = medusa_packed_mask
-        inputs['medusa_position_offsets'] = medusa_position_offsets
-        return inputs
+            num_medusa_heads = kwargs[
+                'speculative_config'].num_medusa_heads if 'speculative_config' in kwargs else model_config.get(
+                    'medusa_num_heads', None)
+            num_medusa_layers = model_config.get('medusa_num_layers', None)
+        medusa_weights = load_medusa_hf(medusa_path=speculative_model_dir,
+                                        num_medusa_heads=num_medusa_heads,
+                                        num_medusa_layers=num_medusa_layers,
+                                        mapping=mapping,
+                                        dtype="float16",
+                                        is_modelopt_ckpt=is_modelopt_ckpt)
+        weights.update(medusa_weights)
+        model.load(weights)
+        return model

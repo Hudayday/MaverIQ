@@ -43,7 +43,23 @@ NO_SUPPORTED_CONFIGS = {'falcon-7b':[],
                         'llama-2-7b':[(4, 1, 'int4_gptq', False), (4, 2, 'int4_gptq', False), (8, 1, 'int8', False), (8, 1, 'int8', True), (8, 1, 'int4', False), (8, 1, 'int4', True), (8, 1, 'int4_gptq', False) ],
                         'llama-2-13b':[(8, 1, 'int4_gptq', False)],
                         'llama-2-70b':[(1, 1, 'float16', False), (1, 1, 'float16', True), (1, 1, 'int8', False), (1, 1, 'int8', True), (1, 2, 'float16', False), (1, 2, 'float16', True), (2, 1, 'float16', False), (2, 1, 'float16', True)]}
-   
+
+clients = {}
+
+def controller_send(client_id, message):
+    """Send a message to a connected client."""
+    global clients
+
+    if client_id not in clients:
+        print(f"[CTRL] Client {client_id} not found.")
+        return
+    sock, _ = clients[client_id]
+    send_msg(sock, message.encode())
+
+def controller_activate_task(task_id):
+    """Trigger when all nodes for a task are ready."""
+    print(f"[CTRL] ✅ Task {task_id} fully connected — activating workload.")
+
 def init(hybrid_threshold = 0.7):
     '''
     Function to initialize controller
@@ -793,7 +809,7 @@ def generate_tensorrt_file(usr_id, model, pp_map, dtype, pruning, int8_kv, tp_si
 
     command = ['python3']
     #Convert checkpoint
-    command.append(f'{TRT_LLM_DIR}/examples/{model_dir}/convert_checkpoint.py')
+    command.append(f'{TRT_LLM_DIR}/examples/models/core/{model_dir}/convert_checkpoint.py')
     command.append('--model_dir')
 
     if model_dir == 'llama':
@@ -832,10 +848,10 @@ def generate_tensorrt_file(usr_id, model, pp_map, dtype, pruning, int8_kv, tp_si
     command.append(f'{tp_size}')
     command.append('--pp_size')
     command.append(f'{pp_size}')
-    command.append(f'--pp_map')
+    #command.append(f'--pp_map')
     
-    for i in pp_map:
-        command.append(f'{int(i)}')
+    #for i in pp_map:
+    #    command.append(f'{int(i)}')
 
     if dtype == 'int8' or dtype == 'int4':
         command.append('--use_weight_only')
@@ -860,25 +876,25 @@ def generate_tensorrt_file(usr_id, model, pp_map, dtype, pruning, int8_kv, tp_si
     if pruning is None:
         command = ['trtllm-build','--checkpoint_dir',f'{OUTPUTS_DIR}/model_profile_tmp/ckpt/{usr_id}/',
                     '--gemm_plugin','float16',
-                    '--use_custom_all_reduce','disable',
+                    #'--use_custom_all_reduce','disable',
                     '--output_dir',f'{OUTPUTS_DIR}/model_profile_tmp/engine/{usr_id}/',
                     '--workers',f'{torch.cuda.device_count()}','--max_batch_size',f'{batch_size}']
     else:
         command = ['trtllm-build','--checkpoint_dir',f'{OUTPUTS_DIR}/model_profile_tmp/ckpt/{usr_id}/',
                     #'--weight_sparsity',
                     '--gemm_plugin','float16',
-                    '--use_custom_all_reduce','disable',
+                    #'--use_custom_all_reduce','disable',
                     '--output_dir',f'{OUTPUTS_DIR}/model_profile_tmp/engine/{usr_id}/',
                     '--workers',f'{torch.cuda.device_count()}','--max_batch_size',f'{batch_size}']
 
     if 'falcon' in model:
         command.append('--gpt_attention_plugin')
         command.append('float16')
-
+    '''
     if dtype == 'int8' or dtype == 'int4':
         command.append('--weight_only_precision')
         command.append(f'{dtype}')
-
+    '''
     if int8_kv is True and dtype == 'float16':
         command.append('--strongly_typed')
 
@@ -1038,89 +1054,95 @@ def model_unload(usr_id):
     print(f'removing client {usr_id}')
 
 
-def model_inference(usr_id, req_time, prompt, preempt = False):
-    '''
-    Function to add request into the correct queue
-    
-    Input:  
-        - usr_id (int): ID of model to be loaded
-        - req_time (float): Timestamp that the request was generated
-        - prompt (str): Requested prompt
-        - preempt (bool): Flag that determines whether to preempt (prioritize) the request on the top of the queue
-    
-    Output: 
-        - No Output -- Append request to queue
-    '''
-    global req_id
+def model_inference(usr_id, req_time, full_cmd, preempt=False):
+    """
+    usr_id: int - client ID
+    req_time: float - request time (ignored here)
+    full_cmd: str - already formatted command string, e.g.
+                    "inference task_llama2 5 1761282140.67 Hello World"
+    preempt: bool - whether to enqueue with priority
+    """
     global client_queues
     global model_dict
 
-    req_time = str(time.time()) # Update request time for better accuracy
-
-
     if model_dict.get(f'{usr_id}', False):
-        #print("ADDED")
-        if usr_id != 0:
-            req_id += 1
-            #req_time = time.time()
-            prompt = str(req_id) + ' ' + str(req_time) + ' ' + prompt
+        if not preempt:
+            client_queues.append({'usr_id': usr_id, 'cmd': full_cmd})
         else:
-            prompt = str(0) + ' ' + str(req_time) + ' ' + prompt
-
-        if preempt is False:
-            client_queues.append({'usr_id': usr_id, 'cmd' : prompt})
-        else:
-            client_queues.appendleft({'usr_id': usr_id, 'cmd' : prompt})
+            client_queues.appendleft({'usr_id': usr_id, 'cmd': full_cmd})
+        print(f"[CTRL] Queued inference for {usr_id}: {full_cmd}")
     else:
-        print('Invalid usr_id, please load the model first.')
+        print(f"[WARN] Invalid usr_id {usr_id}, please load the model first.")
 
 
 def process_command(user_input):
-    '''
-    Function to process input using separate threads
-    
-    Input:  
-        - user_input (str): User's input from CMD
-    
-    Output: 
-        - No Output -- Process CMD input using seperate threads
-    '''
-    parts = user_input.split()
-
+    """
+    Handle user commands typed in controller console.
+    (No direct socket reading here — only sends to clients.)
+    """
+    parts = user_input.strip().split()
     if len(parts) < 2:
+        print("[WARN] Invalid input. Format: <client_id> <cmd> [args...]")
         return
-    usr_id = parts[0]
-    cmd = parts[1]
 
-    if cmd != 'remove':
-        args = parts[2:]
+    client_id, cmd, *args = parts
 
-    def handle_command(func, *func_args):
-        func(*func_args)
-
-    if parts[0] == 'register':
-        # Model profiling
-        thread = threading.Thread(target=handle_command, args=(profiling_helper, parts[1]))
+    def handle_thread(func, *params):
+        thread = threading.Thread(target=func, args=params, daemon=True)
         thread.start()
 
-    elif cmd == 'deploy' and len(args) > 1:
-        #slo, float16, deployment_strategy, batch_size and accuracy are optional
+    # ========== Existing commands ==========
+    if cmd == "deploy" and len(args) >= 3:
         slo = float(args[3]) if len(args) > 3 else 0
         float16_only = args[4] if len(args) > 4 else '0'
         deployment_strategy = args[5] if len(args) > 5 else 'llf'
         batch_size = int(args[6]) if len(args) > 6 else 1
         accuracy = float(args[7]) if len(args) > 7 else 0
+        handle_thread(model_process, client_id, args[0], int(args[1]), args[2],
+                      slo, float16_only, deployment_strategy, batch_size, accuracy)
+        return
 
-        thread = threading.Thread(target=handle_command, args=(model_process, usr_id, args[0], int(args[1]), args[2], slo, float16_only, deployment_strategy, batch_size, accuracy))
-        thread.start()
-    elif cmd == 'remove':
-        thread = threading.Thread(target=handle_command, args=(model_unload, usr_id))
-        thread.start()
-    elif cmd in ['inference', 'prior_inference']:
-        thread = threading.Thread(target=handle_command, args=(model_inference, usr_id, args[0], ' '.join(args[1:]), cmd == 'prior_inference'))
-        thread.start()
+    elif cmd == "remove":
+        handle_thread(model_unload, client_id)
+        return
+
+    elif cmd in ["inference", "prior_inference"]:
+        task_id = args[0]
+        input_text = " ".join(args[1:])
+        global req_id
+        req_id += 1
+        req_time = str(time.time())
+
+        # new format： inference <task_id> <req_id> <start_time> <text>
+        full_cmd = f"inference {task_id} {req_id} {req_time} {input_text}"
+
+        handle_thread(model_inference, client_id, req_time, full_cmd, cmd == "prior_inference")
+        return
+
+    # ========== New distributed-control commands ==========
+    elif cmd == "add":
+        # add <task_id> <prev_addr> <next_addr> <output_mode>
+        if len(args) < 4:
+            print("[WARN] Usage: <client_id> add <task_id> <prev_addr> <next_addr> <output_mode>")
+            return
+        task_id, prev_addr, next_addr, output_mode = args[:4]
+        controller_send(client_id, f"add {task_id} {prev_addr} {next_addr} {output_mode}")
+        print(f"[CTRL] Sent 'add' to {client_id}")
+
+    elif cmd == "remove_task":
+        if len(args) < 1:
+            print("[WARN] Usage: <client_id> remove_task <task_id>")
+            return
+        task_id = args[0]
+        controller_send(client_id, f"remove {task_id}")
+        print(f"[CTRL] Sent 'remove' to {client_id}")
+
+    elif cmd == "exit":
+        controller_send(client_id, "exit")
+        print(f"[CTRL] Sent 'exit' to {client_id}")
+
     else:
-        print('Unrecognized command!')
+        print(f"[WARN] Unknown command: {cmd}")
 
 
 def external_inputs(cmd):
@@ -1179,12 +1201,12 @@ def user_inputs():
             return
         usr_id = parts[0]
         cmd = parts[1]
-
+        '''
         if cmd == 'inference':
 
             req_time = str(time.time())
             user_input = " ".join([parts[0],parts[1],req_time,parts[2]])
-
+        '''
 
         process_command(user_input)
 
@@ -1264,29 +1286,13 @@ def start_monitor(period = 1):
         time.sleep(period)
 
 
-def inference_main(save_model = False, external_input = False, hybrid_threshold = 0.7):
-    '''
-    Function to monitor GPU-memory usage
-
-    Input:
-        - save_model (bool): Flag to determine whether to save the generated engines
-        - external_input (boll):  Flag to determine whether to enable external inputs
-        - hybrid_threshold (float): Selected GPU-utilization threshlod for deployment strategy
-
-    Output:
-        - No Output
-    '''
-    global gpu_is_busy
-    global model_dict
-    global client_queues
-    global SAVE_MODEL
-    global load_lock
-    global monitor_instance
+def inference_main(save_model=False, external_input=False, hybrid_threshold=0.7):
+    """
+    Main controller loop — accepts client connections, listens for messages, and dispatches events.
+    """
+    global gpu_is_busy, model_dict, client_queues, SAVE_MODEL, load_lock, monitor_instance, clients
 
     init(hybrid_threshold)
-
-    # lat_coef = 0.5 # Cost Calculation
-
     initialize_gpu()
 
     SAVE_MODEL = save_model
@@ -1296,82 +1302,90 @@ def inference_main(save_model = False, external_input = False, hybrid_threshold 
     server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server_socket.bind((host, port))
     server_socket.listen(5)
-    print(f"Server is listening on {host}:{port}")
+    print(f"[CTRL] Server listening on {host}:{port}")
 
     sockets_list = [server_socket]
-    clients = {} 
+    #clients = {}
+    ready_nodes = {}         # {task_id: set(ready_node_names)}
+    expected_nodes = {}      # {task_id: set(expected_node_names)} (optional topology map)
 
-    # Input Thread
-    if external_input == False:
-        threading.Thread(target = user_inputs, args=(), daemon=True).start()
-
-    # Setting monitor
-    print('GPU monitoring set up')
-    threading.Thread(target = start_monitor, args=(), daemon=True).start()
-
-    threading.Thread(target = sending_inputs, args=(clients,), daemon=True).start()
+    # ========== Background threads ==========
+    if not external_input:
+        threading.Thread(target=user_inputs, daemon=True).start()
+    threading.Thread(target=start_monitor, daemon=True).start()
+    threading.Thread(target=sending_inputs, args=(clients,), daemon=True).start()
 
     try:
         while True:
             read_sockets, _, exception_sockets = select.select(sockets_list, [], sockets_list)
 
-            for notified_socket in read_sockets:
+            for sock in read_sockets:
 
-                # Client Registration
-                if notified_socket == server_socket:
+                # ========== New client connecting ==========
+                if sock == server_socket:
                     client_socket, client_address = server_socket.accept()
-                    #client_id = client_socket.recv(1024).decode()
                     client_id = recv_msg(client_socket).decode()
-                    print(f"Accepted new connection from {client_address} with ID {client_id}")
-                    time.sleep(10)
-                    model_dict[f'{client_id}'] = True
-                    model_set_busy(client_id, False)
+                    print(f"[CTRL] Accepted connection from {client_address}, ID={client_id}")
 
-                    load_lock = False
                     clients[client_id] = (client_socket, client_address)
-                    #client_queues[client_id] = queue.Queue()
                     sockets_list.append(client_socket)
+                    model_dict[client_id] = True
+                    model_set_busy(client_id, False)
+                    load_lock = False
 
-                    print()
-                    print('GPU info:')
-                    print(monitor_instance.get_available_mem())
-                    print()
+                    print(f"[CTRL] Current GPU info:\n{monitor_instance.get_available_mem()}\n")
 
-                # Client returns result
+                # ========== Existing client message ==========
                 else:
-                    client_id = [id for id, (sock, _) in clients.items() if sock == notified_socket][0]
-                    message = recv_msg(notified_socket)
-                    #message = notified_socket.recv(819200)
-                    if message:
-                        print(f'RECEIVED: {message.decode()}')
-                        model_set_busy(client_id, False)
-                        if message.decode() != 'finished': #output the file
-                            print(f"Received from client {client_id}: {message.decode()}")
-                    else:
-                        print(f"Closed connection from client {client_id}")
-                        sockets_list.remove(notified_socket)
-                        notified_socket.close()
-                        #del client_queues[client_id]
-                        del clients[client_id]
+                    client_id = next(k for k, (v, _) in clients.items() if v == sock)
+                    message = recv_msg(sock)
+                    if not message:
+                        print(f"[CTRL] Connection closed from {client_id}")
+                        sockets_list.remove(sock)
+                        sock.close()
                         model_dict[client_id] = False
+                        del clients[client_id]
+                        continue
 
-            for notified_socket in exception_sockets:
-                client_id = [id for id, (sock, _) in clients.items() if sock == notified_socket][0]
-                sockets_list.remove(notified_socket)
-                notified_socket.close()
-                #del client_queues[client_id]
-                #del clients[client_id]        
-                file_path = f'{OUTPUTS_DIR}/model_profile_tmp/engine/{client_id}'
-                if os.path.exists(file_path):
-                    # Delete the checkpoint
-                    shutil.rmtree(file_path)               
-        
+                    msg = message.decode().strip()
+                    print(f"[CTRL] Received from {client_id}: {msg}")
+
+                    # --- 1. Node reports TASK_READY ---
+                    if msg.startswith("TASK_READY"):
+                        _, task_id, node_name = msg.split(maxsplit=2)
+                        ready_nodes.setdefault(task_id, set()).add(node_name)
+                        print(f"[CTRL] Node {node_name} ready for task {task_id}")
+
+                        # Check if all expected nodes ready
+                        if task_id in expected_nodes and \
+                           ready_nodes[task_id] >= expected_nodes[task_id]:
+                            print(f"[CTRL] All nodes ready for task {task_id}, activating task.")
+                            controller_activate_task(task_id)
+
+                    # --- 2. Node result message ---
+                    elif msg != "finished":
+                        print(f"[CTRL] Output from {client_id}: {msg}")
+                        model_set_busy(client_id, False)
+
+                    # --- 3. Finished signal ---
+                    elif msg == "finished":
+                        print(f"[CTRL] Client {client_id} finished job.")
+                        model_set_busy(client_id, False)
+
+            # ========== Handle broken sockets ==========
+            for sock in exception_sockets:
+                client_id = next(k for k, (v, _) in clients.items() if v == sock)
+                print(f"[CTRL] Exception on socket {client_id}")
+                sockets_list.remove(sock)
+                sock.close()
+                model_dict[client_id] = False
+                del clients[client_id]
+
     finally:
-        print('End of Service')
-        for i in model_dict.keys():
-            if model_dict[i] == True:
-                model_unload(i)
-
+        print('[CTRL] Shutting down.')
+        for cid, active in model_dict.items():
+            if active:
+                model_unload(cid)
         server_socket.close()
 
 
